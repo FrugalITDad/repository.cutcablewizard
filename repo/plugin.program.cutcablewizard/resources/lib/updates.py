@@ -14,6 +14,9 @@ ADDON_ID      = 'plugin.program.cutcablewizard'
 HOME          = xbmcvfs.translatePath("special://home/")
 ADDON_PROFILE = xbmcvfs.translatePath(xbmcaddon.Addon(ADDON_ID).getAddonInfo('profile'))
 
+MANIFEST_URL  = ("https://raw.githubusercontent.com/FrugalITDad/"
+                 "repository.cutcablewizard/main/builds.json")
+
 ADMIN_BUILD_ID      = 'cordcutter_admin'
 ADMIN_BUILD_NAME    = 'CordCutter Admin'
 ADMIN_DEFAULT_STEPS = ['audio', 'device_name', 'iptv_sync']
@@ -27,12 +30,24 @@ FIRSTRUN_DONE_FILE  = os.path.join(HOME, 'firstrun_completed.json')
 POST_UPDATE_FILE    = os.path.join(HOME, 'post_update.json')
 RESTORE_DIR         = os.path.join(HOME, 'cutcable_restore')
 SNOOZE_FILE         = os.path.join(HOME, 'update_snooze.json')
+FAVOURITES_REL      = 'userdata/favourites.xml'
+FAVOURITES_FILE     = os.path.join(HOME, 'userdata', 'favourites.xml')
+
+# Notes the wizard keeps about the installed build; cleared by every install
+STATE_FILES = ['firstrun.txt', 'firstrun_steps.txt', 'last_update_check.txt',
+               'post_fresh_start.txt', 'firstrun_completed.json', 'post_update.json',
+               'update_snooze.json', 'cache_tuned.json', 'platform_checked.json',
+               'iptv_sync_attempts.txt']
 
 # Canonical order of First Run steps (must match service.run_first_time_setup)
 # ('buffer' was retired in 2.11: on Kodi 21 the video buffer is set
 #  automatically by tune_cache(); builds that still list it are ignored.)
-ALL_STEPS = ['subtitles', 'audio', 'weather', 'device_name', 'simkl',
-             'jellycon', 'iagl', 'iptv_sync']
+ALL_STEPS = ['subtitles', 'audio', 'weather', 'device_name', 'iagl', 'iptv_sync']
+
+# Not part of First Run Setup, but someone may have turned these on and signed
+# in by hand. If enabled, their login and enabled state survive an update of a
+# public build.
+OPTIONAL_ACCOUNT_ADDONS = ['script.simkl', 'plugin.video.jellycon']
 
 # Kodi audio settings the 'audio' step changes. Order matters when they are
 # re-applied: Kodi only shows (and so only accepts) the passthrough options
@@ -48,14 +63,10 @@ AUDIO_SETTINGS = ['audiooutput.channels', 'audiooutput.passthrough',
 #   addons   -> addon enabled/disabled state re-applied on next boot
 #   paths    -> files/folders (relative to HOME) copied back over the new build
 STEP_PRESERVE = {
-    'subtitles':   {'settings': ['subtitles.enabled']},
+    'subtitles':   {'settings': ['locale.subtitlelanguage']},
     'audio':       {'settings': AUDIO_SETTINGS},
     'device_name': {'settings': ['services.devicename']},
     'weather':     {'paths': ['userdata/addon_data/weather.multi']},
-    'simkl':       {'paths': ['userdata/addon_data/script.simkl'],
-                    'addons': ['script.simkl']},
-    'jellycon':    {'paths': ['userdata/addon_data/plugin.video.jellycon'],
-                    'addons': ['plugin.video.jellycon']},
     'iagl':        {'paths': ['userdata/addon_data/plugin.program.iagl']},
     # iptv_sync has nothing to capture; it is simply re-run after the update.
 }
@@ -103,6 +114,22 @@ def get_installed_info():
         return None, data.strip()
     except Exception:
         return None, None
+
+
+def find_build(manifest, build_id):
+    """
+    Returns (build, retired). A build that is no longer published can be named
+    in the "replaces" list of another build in builds.json; that build is then
+    returned with retired=True. (None, False) if neither exists.
+    """
+    builds = (manifest or {}).get('builds', [])
+    for b in builds:
+        if b.get('id') == build_id:
+            return b, False
+    for b in builds:
+        if build_id and build_id in (b.get('replaces') or []):
+            return b, True
+    return None, False
 
 
 # ---------------------------------------------------------------------------
@@ -263,6 +290,18 @@ def make_request(url, headers=None, **kwargs):
     if auth:
         req.add_unredirected_header('Authorization', auth)
     return req
+
+
+def get_json(url):
+    """Downloads and parses a public JSON file. Returns None on any failure."""
+    try:
+        req = make_request(url, {'User-Agent': 'Kodi-Wizard'})
+        with urllib.request.urlopen(req, context=ssl_context(), timeout=15) as r:
+            return json.loads(r.read().decode('utf-8'))
+    except Exception as e:
+        if is_cert_error(e):
+            log(f"Certificate check failed for {url}: {e}", xbmc.LOGWARNING)
+        return None
 
 
 def github_api_request(api_url, token):
@@ -452,6 +491,54 @@ def get_kodi_setting(setting):
     return False, None
 
 
+def save_kodi_settings():
+    """
+    Writes Kodi's settings to disk now. Kodi otherwise keeps changes made
+    through JSON-RPC in memory until it closes normally, so they are lost if
+    the device is unplugged or kills Kodi. Changing any skin setting saves
+    them all (there is no command just for saving).
+    """
+    xbmc.executebuiltin('Skin.SetBool(cutcable_settings_saved)', True)
+
+
+def set_kodi_setting(setting, value):
+    """Changes a Kodi setting. Returns True only if Kodi accepted it."""
+    data = _rpc("Settings.SetSettingValue", {"setting": setting, "value": value})
+    return bool(data) and 'error' not in data
+
+
+# Kodi 21 has no plain on/off setting for subtitles: the preferred subtitle
+# language decides it, and "none" means off. The builds also ship a4kSubtitles
+# set to download and show subtitles by itself, which ignores "none", so its
+# automatic search has to be switched together with it.
+SUBTITLE_SETTING = 'locale.subtitlelanguage'
+SUBTITLE_ADDON   = 'service.subtitles.a4ksubtitles'
+
+
+def set_auto_subtitle_search(on):
+    try:
+        addon = xbmcaddon.Addon(SUBTITLE_ADDON)
+        # Without automatic download, a4kSubtitles would open its search
+        # window on every video - so don't switch that on.
+        if on and addon.getSetting('general.auto_download') != 'true':
+            return
+        addon.setSetting('general.auto_search', 'true' if on else 'false')
+    except Exception as e:                              # not in this build
+        log(f"Automatic subtitle search not changed: {e}")
+
+
+def set_subtitles(on):
+    """Turns subtitles on or off. Returns True if Kodi accepted it."""
+    if not on:
+        set_auto_subtitle_search(False)
+        return set_kodi_setting(SUBTITLE_SETTING, 'none')
+    ok, current = get_kodi_setting(SUBTITLE_SETTING)
+    if ok and current != 'none':
+        return True                                     # already on: keep the language
+    set_auto_subtitle_search(True)
+    return set_kodi_setting(SUBTITLE_SETTING, 'default')    # same language as Kodi's menus
+
+
 def get_addon_enabled(addon_id):
     data = _rpc("Addons.GetAddonDetails", {"addonid": addon_id, "properties": ["enabled"]})
     try:
@@ -468,13 +555,16 @@ def _copy_any(src, dst):
         shutil.copy2(src, dst)
 
 
-def snapshot_user_settings(steps):
+def snapshot_user_settings(steps, build_id=None, copy=True):
     """
+    copy=False only lists the files to keep (for updates that leave them in place).
+
     Call BEFORE wipe_kodi(). Records Kodi settings / addon states and copies
     the files each carried step touches into RESTORE_DIR.
     """
     shutil.rmtree(RESTORE_DIR, ignore_errors=True)
-    os.makedirs(RESTORE_DIR, exist_ok=True)
+    if copy:
+        os.makedirs(RESTORE_DIR, exist_ok=True)
 
     state = {'steps': list(steps), 'settings': {}, 'addons': {}, 'paths': []}
     for step in steps:
@@ -491,7 +581,22 @@ def snapshot_user_settings(steps):
             src = os.path.join(HOME, rel)
             if os.path.exists(src):
                 try:
-                    _copy_any(src, os.path.join(RESTORE_DIR, rel))
+                    if copy:
+                        _copy_any(src, os.path.join(RESTORE_DIR, rel))
+                    state['paths'].append(rel)
+                except Exception as e:
+                    log(f"Snapshot of {rel} failed: {e}", xbmc.LOGWARNING)
+    if build_id != ADMIN_BUILD_ID:          # admin accounts come from the build
+        for addon_id in OPTIONAL_ACCOUNT_ADDONS:
+            if not get_addon_enabled(addon_id):
+                continue
+            state['addons'][addon_id] = True
+            rel = f'userdata/addon_data/{addon_id}'
+            src = os.path.join(HOME, rel)
+            if os.path.exists(src):
+                try:
+                    if copy:
+                        _copy_any(src, os.path.join(RESTORE_DIR, rel))
                     state['paths'].append(rel)
                 except Exception as e:
                     log(f"Snapshot of {rel} failed: {e}", xbmc.LOGWARNING)
@@ -635,6 +740,55 @@ def prompt_update(name, installed, latest, changelog='', heading="Update Availab
             dialog.textviewer(f"What's new in {name} v{latest}", changelog)
             continue
         return result == 1
+
+
+# ---------------------------------------------------------------------------
+# "Update Kodi" notice for Fire TV
+# ---------------------------------------------------------------------------
+# Everywhere else a store updates Kodi. On Fire TV it is installed by hand, so
+# the wizard tells the user. The version comes from "fire_tv_kodi" in
+# builds.json - set it only once the builds work on that version.
+KODI_NOTICE_FILE = os.path.join(HOME, 'kodi_notice.json')
+KODI_NOTICE_DAYS = 7
+
+
+def is_fire_tv():
+    """Amazon's TV devices all have model names starting with AFT."""
+    return bool(xbmc.getCondVisibility('System.Platform.Android')
+                and re.search(r';\s*AFT\w+', xbmc.getUserAgent()))
+
+
+def kodi_notice_due():
+    if not is_fire_tv():
+        return False
+    try:
+        with open(KODI_NOTICE_FILE, 'r') as f:
+            shown = float(json.load(f)['shown'])
+        return not 0 <= time.time() - shown < KODI_NOTICE_DAYS * 86400
+    except Exception:
+        return True
+
+
+def show_kodi_notice(manifest):
+    """Returns True if the notice was shown."""
+    wanted  = str((manifest or {}).get('fire_tv_kodi') or '').strip()
+    m       = re.match(r'[\d.]+', xbmc.getInfoLabel('System.BuildVersion') or '')
+    running = m.group(0) if m else ''
+    if not wanted or not running or not is_newer(wanted, running):
+        return False
+    log(f"Kodi {running} is older than {wanted}; showing the Fire TV update notice.")
+    xbmcgui.Dialog().ok(
+        "Kodi Update Available",
+        f"Kodi [B]{wanted}[/B] is out; this Fire TV has {running}. Your build and settings are kept.\n\n"
+        "1. Close Kodi and open the [B]Downloader[/B] app\n"
+        "2. Go to [B]kodi.tv/download/android[/B]\n"
+        "3. Choose [B]ARMV7A (32-BIT)[/B], then Install")
+    try:
+        with open(KODI_NOTICE_FILE, 'w') as f:
+            json.dump({'shown': time.time()}, f)
+    except Exception as e:
+        log(f"Could not save the Kodi notice date: {e}", xbmc.LOGWARNING)
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -801,6 +955,32 @@ def find_incompatible_addons():
     return bad
 
 
+# The check above reads thousands of files, so it runs once per installed build
+# (and again if Kodi itself changes, e.g. from 32-bit to 64-bit).
+PLATFORM_MARKER = os.path.join(HOME, 'platform_checked.json')
+
+
+def _platform_key():
+    build_id, version = get_installed_info()
+    return [build_id, version, sorted(this_platform()[0])]
+
+
+def platform_check_done():
+    try:
+        with open(PLATFORM_MARKER, 'r') as f:
+            return json.load(f) == _platform_key()
+    except Exception:
+        return False
+
+
+def mark_platform_checked():
+    try:
+        with open(PLATFORM_MARKER, 'w') as f:
+            json.dump(_platform_key(), f)
+    except Exception as e:
+        log(f"Could not write {PLATFORM_MARKER}: {e}", xbmc.LOGWARNING)
+
+
 def remove_addon_folders(addon_ids):
     removed = []
     for addon_id in addon_ids:
@@ -824,7 +1004,6 @@ def remove_addon_folders(addon_ids):
 IAGL_DATA_DIR = os.path.join(HOME, 'userdata', 'addon_data', 'plugin.program.iagl')
 
 
-FAVOURITES_FILE = os.path.join(HOME, 'userdata', 'favourites.xml')
 _ADDON_REF_RE   = re.compile(r'(?:plugin|script)://([A-Za-z0-9_.\-]+)'
                              r'|Run(?:Addon|Script)\(\s*"?([A-Za-z0-9_\-]+\.[A-Za-z0-9_.\-]+)\s*[,")]')
 
@@ -961,69 +1140,180 @@ def recommended_cache_mb(ram_mb):
     """
     if not ram_mb:
         return None
-    if ram_mb < 1400:
+    if ram_mb < LOW_RAM_MB:
         return 64
     if ram_mb < 2400:
         return 128
-    if ram_mb < 3400:
+    if ram_mb < HIGH_RAM_MB:
         return 192
     return 256
 
 
-# Size Kodi stores downloaded artwork at (posters / backgrounds). Kodi 21's
-# defaults are 720 / 1080; smaller copies decode faster in widgets and keep
-# the Thumbnails folder about half the size on low-storage devices.
-IMAGE_RES = (('imageres', 512), ('fanartres', 720))
+# ---------------------------------------------------------------------------
+# Settings that depend on the device (applied by every install)
+# ---------------------------------------------------------------------------
+# Builds are made on a Fire TV and carry that device's values. After a build is
+# unpacked, and before Kodi starts with it, these are set for the device it is
+# being installed on.
+#
+#   memory              buffer        menu size (Android)   artwork stored at
+#   under 1.4 GB        64 MB         720p                  512 / 720
+#   1.5 - 2 GB          128 MB        1080p                 512 / 720
+#   3 GB                192 MB        1080p                 512 / 720
+#   4 GB+               256 MB        1080p                 720 / 1080 *
+#   Xbox                64 MB         -                     512 / 720
+#
+# Menu size is only what menus are drawn at; video still plays at full quality.
+# * Kodi's own defaults, sharper. Used only with room for the larger files.
+LOW_RAM_MB        = 1400
+HIGH_RAM_MB       = 3400
+GAMING_RAM_MB     = 1700      # a 2 GB device reports about 1800-1950
+ARTWORK_SMALL     = {'imageres': 512, 'fanartres': 720}
+ARTWORK_LARGE     = {'imageres': 720, 'fanartres': 1080}
+ARTWORK_FREE_MB   = 4096
+GUISETTINGS       = os.path.join(HOME, 'userdata', 'guisettings.xml')
 ADVANCED_SETTINGS = os.path.join(HOME, 'userdata', 'advancedsettings.xml')
 
 
-def tune_images():
-    """
-    Adds <imageres>/<fanartres> to advancedsettings.xml when they are not
-    already set (a value already in the file is left alone). Kodi reads the
-    file at startup, so this applies from the next start. Returns the list
-    of tags added.
-    """
-    path = ADVANCED_SETTINGS
+def device_profile():
+    """What this device is and the values that suit it. None = leave as it is."""
+    android, uwp = (bool(xbmc.getCondVisibility(f'System.Platform.{p}')) for p in ('Android', 'UWP'))
+    ram = device_ram_mb()
     try:
-        with open(path, 'r', encoding='utf-8') as f:
+        free = int(shutil.disk_usage(HOME).free / 1048576)
+    except Exception:
+        free = 0
+    strong = bool(ram and ram >= HIGH_RAM_MB and not uwp and free >= ARTWORK_FREE_MB)
+    return {
+        'device':  this_platform()[1], 'ram_mb': ram, 'free_mb': free, 'android': android,
+        # Xbox gives apps about 1 GB whatever the console has, while Kodi
+        # reports the console's full memory.
+        'buffer_mb': UWP_CACHE_MB if uwp else recommended_cache_mb(ram),
+        'menu_size': (720 if ram < LOW_RAM_MB else 1080) if android and ram else None,
+        'artwork':   ARTWORK_LARGE if strong else ARTWORK_SMALL,
+    }
+
+
+def _write_xml(path, text):
+    ET.fromstring(text)                               # never write a broken file
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + '.part'
+    with open(tmp, 'w', encoding='utf-8') as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
+def _tune_guisettings(profile):
+    """Edits the unpacked guisettings.xml (Kodi reads it on its next start)."""
+    with open(GUISETTINGS, 'r', encoding='utf-8') as f:
+        text = f.read()
+    if '</settings>' not in text:
+        return
+    values = {'filecache.memorysize': profile['buffer_mb']}
+    if profile['android']:
+        values['videoscreen.limitgui'] = profile['menu_size']
+    elif profile['device'] != 'this device':
+        # The Fire TV's sound outputs and screen mode don't exist here; without
+        # these lines Kodi picks this device's own defaults.
+        for key in ('audiooutput.audiodevice', 'audiooutput.passthroughdevice',
+                    'videoscreen.resolution', 'videoscreen.limitgui'):
+            text = _setting_re(key).sub('', text)
+    for key, value in values.items():
+        if value is None:
+            continue
+        line = f'<setting id="{key}">{value}</setting>'
+        text, found = _setting_re(key).subn(line, text)
+        if not found:
+            close = text.rfind('</settings>')
+            text = text[:close] + f'    {line}\n' + text[close:]
+    _write_xml(GUISETTINGS, text)
+
+
+def _setting_re(key):
+    return re.compile(r'<setting id="' + re.escape(key) + r'"(?:[^>]*/>|[^>]*>[^<]*</setting>)')
+
+
+def _tune_artwork(sizes):
+    """
+    Sets <imageres>/<fanartres> in advancedsettings.xml. A value other than the
+    wizard's own (set by hand in the build) is left alone.
+    """
+    try:
+        with open(ADVANCED_SETTINGS, 'r', encoding='utf-8') as f:
             text = f.read()
     except FileNotFoundError:
         text = '<advancedsettings>\n</advancedsettings>\n'
-    except Exception as e:
-        log(f"Image sizes: could not read advancedsettings.xml: {e}", xbmc.LOGWARNING)
-        return []
-    try:
-        root = ET.fromstring(text)
-    except ET.ParseError as e:
-        log(f"Image sizes: advancedsettings.xml is not valid XML ({e}); leaving it alone.",
-            xbmc.LOGWARNING)
-        return []
+    root = ET.fromstring(text)
     if root.tag != 'advancedsettings':
-        return []
-    missing = [(tag, val) for tag, val in IMAGE_RES if root.find(tag) is None]
-    if not missing:
-        return []
-    close = text.rfind('</advancedsettings>')
-    if close == -1:                                   # <advancedsettings/>
-        text = re.sub(r'<advancedsettings\s*/>', '<advancedsettings>\n</advancedsettings>', text, 1)
-        close = text.rfind('</advancedsettings>')
-    lines = ''.join(f'    <{tag}>{val}</{tag}>\n' for tag, val in missing)
-    head = text[:close].rstrip() + '\n'
-    text = head + lines + text[close:]
+        return
+    text = re.sub(r'<advancedsettings\s*/>', '<advancedsettings>\n</advancedsettings>', text, count=1)
+    for tag, value in sizes.items():
+        current = root.find(tag)
+        if current is None:
+            close = text.rfind('</advancedsettings>')
+            text = text[:close].rstrip() + f'\n    <{tag}>{value}</{tag}>\n' + text[close:]
+        elif (current.text or '').strip() in (str(ARTWORK_SMALL[tag]), str(ARTWORK_LARGE[tag])):
+            text = re.sub(rf'<{tag}>[^<]*</{tag}>', f'<{tag}>{value}</{tag}>', text, count=1)
+    _write_xml(ADVANCED_SETTINGS, text)
+
+
+def tune_for_device():
+    """
+    Call AFTER a build is unpacked, before Kodi restarts. A problem here never
+    stops the install: the build then simply keeps the values it came with.
+    """
     try:
-        ET.fromstring(text)                           # never write a broken file
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = path + '.part'
-        with open(tmp, 'w', encoding='utf-8') as f:
-            f.write(text)
-        os.replace(tmp, path)
+        profile = device_profile()
     except Exception as e:
-        log(f"Image sizes: could not update advancedsettings.xml: {e}", xbmc.LOGWARNING)
-        return []
-    added = [tag for tag, _ in missing]
-    log(f"Image sizes: added {', '.join(f'{t}={v}' for t, v in missing)} to advancedsettings.xml.")
-    return added
+        log(f"Device tuning skipped: {e}", xbmc.LOGWARNING)
+        return None
+    for what, step in (('guisettings.xml', lambda: _tune_guisettings(profile)),
+                       ('advancedsettings.xml', lambda: _tune_artwork(profile['artwork']))):
+        try:
+            step()
+        except Exception as e:
+            log(f"Device tuning: {what} left as it was: {e}", xbmc.LOGWARNING)
+    log(f"Device tuning: {profile}")
+    return profile
+
+
+def clear_state_files():
+    for name in STATE_FILES:
+        try:
+            os.remove(os.path.join(HOME, name))
+        except OSError:
+            pass
+
+
+def finish_install(build_id, version, name, keep_state, carried, pending,
+                   firstrun_steps, favourites, maintenance=False, progress=None):
+    """
+    The last steps of every install, after the build's files are in place.
+    keep_state is None for a new install (First Run Setup will run); otherwise
+    it holds the settings to put back after an update.
+    """
+    with open(os.path.join(HOME, 'installed_version.txt'), 'w') as f:
+        f.write(f"{build_id}|{version}")
+    # Build device's SlyGuy ID / CPU type / last merge time
+    reset_slyguy_device_values()
+    if favourites:
+        restore_favourites(favourites)
+    if keep_state is not None:
+        write_post_update(keep_state, name, version)
+        write_completed_firstrun(build_id, carried)
+    # Gaming builds: unpack IAGL's game database (shipped zipped)
+    repair_iagl_db(progress=progress)
+    tune_for_device()            # buffer, menu size, artwork, sound output
+
+    if maintenance:
+        log(f"Maintenance install of {name} v{version}: First Run Setup skipped.")
+    elif keep_state is None or pending:
+        with open(FIRSTRUN_FILE, 'w') as f:
+            f.write("pending")
+        steps = pending if keep_state is not None else firstrun_steps
+        if steps:
+            with open(FIRSTRUN_STEPS_FILE, 'w') as f:
+                f.write(','.join(steps))
 
 
 # SlyGuy add-ons (IPTV Merge and its Pluto / Samsung / Roku / PBS sources)
@@ -1076,12 +1366,8 @@ def tune_cache(force=False):
     """
     if not force and os.path.exists(CACHE_MARKER):
         return None
-    ram  = device_ram_mb()
-    size = recommended_cache_mb(ram)
-    if xbmc.getCondVisibility('System.Platform.UWP'):
-        # Xbox gives apps about 1 GB whatever the console has, while Kodi
-        # reports the console's full memory - use the 1 GB size.
-        size = UWP_CACHE_MB
+    profile   = device_profile()
+    ram, size = profile['ram_mb'], profile['buffer_mb']
     if size not in CACHE_SIZES_MB:
         log(f"Buffer: could not determine device RAM ({ram}); leaving Kodi's setting.")
         return None

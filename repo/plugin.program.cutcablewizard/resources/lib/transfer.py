@@ -10,13 +10,15 @@ Downloads
   - A finished, verified file is also kept until the install succeeds, so a
     failure after downloading never means downloading 450 MB again.
   - Out-of-space and "not found / not allowed" errors are not retried.
+  - The SHA-256 is worked out while downloading, so the finished file doesn't
+    have to be read back. Only data from an earlier run is read from disk.
 
 Extraction
   - Each file that fails to extract is retried once.
   - If extraction still fails, the caller is told which file and why, and can
     offer to retry from the already-downloaded zip.
 """
-import os, json, errno, socket, hashlib, zipfile, urllib.request, urllib.error
+import os, json, errno, hashlib, zipfile, urllib.request, urllib.error
 import xbmc
 
 from resources.lib import updates
@@ -67,12 +69,29 @@ def discard(dest):
             pass
 
 
-def _sha256_of(path):
+def _hash_file(path):
     h = hashlib.sha256()
     with open(path, 'rb') as f:
         for chunk in iter(lambda: f.read(1048576), b''):
             h.update(chunk)
-    return h.hexdigest()
+    return h
+
+
+def _sha256_of(path):
+    return _hash_file(path).hexdigest()
+
+
+def check_zip(path, checksum_verified):
+    """
+    Raises zipfile.BadZipFile if the zip is damaged. When its SHA-256 already
+    matched the published one, only the zip's index is read; decompressing
+    every file to test it (slow on a Fire TV) would prove nothing more. Each
+    file's own checksum is still checked as it is unpacked.
+    """
+    with zipfile.ZipFile(path, 'r') as zf:
+        bad_file = None if checksum_verified else zf.testzip()
+    if bad_file:
+        raise zipfile.BadZipFile(f"Corrupt file in zip: {bad_file}")
 
 
 def download(url, dest, key, headers=None, progress=None, monitor=None):
@@ -100,6 +119,9 @@ def download(url, dest, key, headers=None, progress=None, monitor=None):
     offset  = os.path.getsize(part) if os.path.exists(part) else 0
     if offset:
         log(f"Resuming {key} from {offset} bytes")
+        if progress:
+            progress(0, 0, "Checking what was already downloaded...")
+    sha = _hash_file(part) if offset else hashlib.sha256()
     attempt = 0
     while True:
         hdrs = dict(headers or {})
@@ -120,12 +142,14 @@ def download(url, dest, key, headers=None, progress=None, monitor=None):
                     if offset:
                         log("Server did not resume; starting this download again")
                     offset, total, mode = 0, length, 'wb'
+                    sha = hashlib.sha256()
                 with open(part, mode) as f:
                     while True:
                         chunk = r.read(262144)
                         if not chunk:
                             break
                         f.write(chunk)
+                        sha.update(chunk)
                         offset += len(chunk)
                         if progress and not progress(offset, total, None):
                             raise DownloadCancelled()
@@ -140,6 +164,7 @@ def download(url, dest, key, headers=None, progress=None, monitor=None):
                 discard(dest)
                 _write_meta(meta_path, meta)
                 offset = 0
+                sha = hashlib.sha256()
             elif e.code in NO_RETRY_HTTP:
                 raise
             elif attempt >= len(RETRY_WAITS):
@@ -162,7 +187,9 @@ def download(url, dest, key, headers=None, progress=None, monitor=None):
 
     meta['complete'] = True
     _write_meta(meta_path, meta)
-    return part, _sha256_of(part)
+    if os.path.getsize(part) != offset:         # disk doesn't match what was received
+        return part, _sha256_of(part)
+    return part, sha.hexdigest()
 
 
 def _wait(attempt, err, offset, progress, monitor):

@@ -1,5 +1,5 @@
-import xbmc, xbmcgui, xbmcaddon, os, sys, shutil, urllib.request, urllib.error, json, zipfile, xbmcvfs, re
-from resources.lib import updates, buildtools, binaries, transfer
+import xbmc, xbmcgui, xbmcaddon, os, sys, shutil, urllib.error, json, zipfile, xbmcvfs, re
+from resources.lib import updates, buildtools, binaries, transfer, inplace
 
 # ---------------------------------------------------------------------------
 # Addon Constants
@@ -8,16 +8,16 @@ ADDON    = xbmcaddon.Addon()
 ADDON_ID = ADDON.getAddonInfo('id')
 HOME     = xbmcvfs.translatePath("special://home/")
 
-MANIFEST_URL        = "https://raw.githubusercontent.com/FrugalITDad/repository.cutcablewizard/main/builds.json"
-FIRSTRUN_STEPS_FILE = os.path.join(HOME, 'firstrun_steps.txt')
+FIRSTRUN_STEPS_FILE = updates.FIRSTRUN_STEPS_FILE
 
 BUILD_NAMES = {
     'cordcutter_base':         'CordCutter Base',
     'cordcutter_plus':         'CordCutter Plus',
     'cordcutter_plus_gaming':  'CordCutter Plus w Gaming',
+    'cordcutter_admin':        'CordCutter Admin',
+    # No longer offered; names kept for devices that still have them installed
     'cordcutter_pro':          'CordCutter Pro',
     'cordcutter_pro_gaming':   'CordCutter Pro w Gaming',
-    'cordcutter_admin':        'CordCutter Admin',
 }
 
 HIDDEN_BUILD_IDS = {'cordcutter_fresh_start'}
@@ -26,41 +26,8 @@ HIDDEN_BUILD_IDS = {'cordcutter_fresh_start'}
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-def get_json(url):
-    try:
-        req = urllib.request.Request(url, headers={'User-Agent': 'Kodi-Wizard'})
-        with urllib.request.urlopen(req, context=updates.ssl_context(), timeout=15) as r:
-            return json.loads(r.read().decode('utf-8'))
-    except Exception as e:
-        if updates.is_cert_error(e):
-            xbmc.log(f"[CutCableWizard] Certificate check failed for {url}: {e}", xbmc.LOGWARNING)
-        return None
-
-
-def set_kodi_setting(setting, value):
-    xbmc.executeJSONRPC(json.dumps({
-        "jsonrpc": "2.0",
-        "method": "Settings.SetSettingValue",
-        "params": {"setting": setting, "value": value},
-        "id": 1
-    }))
-
-
-def get_installed_info():
-    path = os.path.join(HOME, 'installed_version.txt')
-    if not os.path.exists(path):
-        return None, None
-    try:
-        with open(path, 'r') as f:
-            data = f.read().strip()
-        if '|' in data:
-            build_id, version = data.split('|', 1)
-            return build_id.strip(), version.strip()
-        return None, data.strip()
-    except Exception:
-        return None, None
-
-
+get_json           = updates.get_json
+get_installed_info = updates.get_installed_info
 github_api_request = updates.github_api_request
 
 
@@ -127,16 +94,12 @@ def wipe_kodi():
                 shutil.rmtree(path, ignore_errors=True)
             except Exception:
                 pass
-    for trigger in ['firstrun.txt', 'firstrun_steps.txt', 'installed_version.txt',
-                    'last_update_check.txt', 'post_fresh_start.txt',
-                    'firstrun_completed.json', 'post_update.json',
-                    'update_snooze.json', 'cache_tuned.json']:
-        path = os.path.join(HOME, trigger)
-        try:
-            if os.path.exists(path):
-                os.remove(path)
-        except Exception:
-            pass
+    updates.clear_state_files()
+    inplace.discard()
+    try:
+        os.remove(os.path.join(HOME, 'installed_version.txt'))
+    except OSError:
+        pass
 
 
 def smart_fresh_start(manifest):
@@ -192,11 +155,11 @@ def smart_fresh_start(manifest):
             transfer.discard(zip_path)
             raise ValueError("The download doesn't match the published checksum (SHA-256), "
                              "so it was not used. Please try again.")
-        with zipfile.ZipFile(part, 'r') as zf:
-            bad_file = zf.testzip()
-        if bad_file:
+        try:
+            transfer.check_zip(part, checksum_verified=bool(expected))
+        except zipfile.BadZipFile:
             transfer.discard(zip_path)
-            raise zipfile.BadZipFile(f"Corrupt file in zip: {bad_file}")
+            raise
 
         dp.update(0, "Wiping Kodi...")
         # Keep admin URL / tokens on devices that have them, and never let an
@@ -223,7 +186,7 @@ def smart_fresh_start(manifest):
 
         updates.restore_admin_config(admin_config)
         updates.restore_newest_wizard()
-        updates.tune_images()
+        updates.tune_for_device()
         updates.reset_slyguy_device_values()
 
         dp.close()
@@ -276,10 +239,112 @@ def has_room_for(size_mb):
     return free_mb >= need_mb, int(free_mb), int(need_mb)
 
 
+def show_installed(name, version, maintenance, updated, pending):
+    if maintenance:
+        done_msg = ("[B]Maintenance install:[/B] First Run Setup is skipped, so the "
+                    "build is exactly as published - ready for your changes and "
+                    "Package & Publish.\n\n"
+                    "You can still run First Run Setup from the wizard menu.")
+    elif not updated:
+        done_msg = ("[B]IMPORTANT:[/B] After you re-open Kodi, First Run Setup starts by "
+                    "itself, usually within a minute. Please wait for it to appear.")
+    elif pending:
+        done_msg = ("Your previous setup choices will be kept. This version adds "
+                    "new setup steps. After you re-open Kodi, please wait up to a "
+                    "minute and you will be asked only about those.")
+    else:
+        done_msg = ("Your previous setup choices (device name, weather, accounts, "
+                    "sound, favourites etc.) will be kept - no First Run Setup needed.\n\n"
+                    "After you re-open Kodi, please wait up to a minute while your "
+                    "settings are re-applied.")
+
+    xbmcgui.Dialog().ok(
+        "Update Complete" if updated else "Install Complete",
+        f"[B]{name} v{version}[/B] has been applied!\n\n"
+        "Kodi must now FORCE CLOSE to load the new skin.\n\n" + done_msg
+    )
+
+
+def update_in_place(url, name, version, build_id, firstrun_steps, extra_headers, carried, pending):
+    """
+    Updates the installed build by replacing only what changed. Returns False
+    if a full install should be done instead; nothing has been changed then.
+    """
+    dp = xbmcgui.DialogProgress()
+    dp.create("CordCutter Wizard", f"Checking what has changed in {name}...")
+
+    def progress(pct, note):
+        dp.update(pct, note)
+        return not dp.iscanceled()
+
+    try:
+        headers = {'User-Agent': 'Kodi-Wizard', 'Accept': 'application/octet-stream'}
+        headers.update(extra_headers or {})
+        token = headers.get('Authorization', '').replace('Bearer ', '')
+        if token and '/releases/download/' in url:
+            url, headers, _sha256 = resolve_github_release_url(url, token)
+        keep_state = updates.snapshot_user_settings(carried, build_id, copy=False)
+        plan = inplace.prepare(url, headers, keep_state['paths'], progress)
+        plan['attempts'] = 0
+        plan['finish'] = {
+            'build_id': build_id, 'version': version, 'name': name, 'keep_state': keep_state,
+            'carried': carried, 'pending': pending, 'firstrun_steps': firstrun_steps,
+            'favourites': updates.read_favourites()}
+        inplace.write_journal(plan)
+    except transfer.DownloadCancelled:
+        dp.close()
+        inplace.discard()
+        binaries.cleanup()
+        return True
+    except inplace.NotPossible as e:
+        dp.close()
+        inplace.discard()
+        binaries.cleanup()
+        xbmc.log(f"[CutCableWizard] Can't update in place ({e}); using the full install.",
+                 xbmc.LOGWARNING)
+        return False
+    except Exception as e:
+        dp.close()
+        inplace.discard()
+        binaries.cleanup()
+        xbmc.log(f"[CutCableWizard] Update could not be prepared: {e!r}", xbmc.LOGWARNING)
+        xbmcgui.Dialog().ok(
+            "Update Not Installed",
+            f"{updates.CERT_ERROR_HELP if updates.is_cert_error(e) else e}\n\n"
+            "Your existing setup has not been modified.")
+        return True
+
+    # From here the journal is on disk: if Kodi closes, the service finishes it.
+    while True:
+        try:
+            inplace.apply(plan, lambda pct, note: dp.update(pct, note))
+            break
+        except Exception as e:
+            dp.close()
+            xbmc.log(f"[CutCableWizard] Update stopped: {e!r}", xbmc.LOGWARNING)
+            if not xbmcgui.Dialog().yesno(
+                    "Update Interrupted",
+                    f"The update stopped: {e}\n\nTry again now? If you choose No, it continues "
+                    "the next time Kodi starts."):
+                return True
+            dp = xbmcgui.DialogProgress()
+            dp.create("CordCutter Wizard", "Updating files...")
+    dp.close()
+    show_installed(name, version, False, True, pending)
+    os._exit(1)
+
+
 def install_build(url, name, version, build_id,
                   firstrun_steps=None, extra_headers=None, sha256=None, size_mb=0,
-                  maintenance=False):
+                  maintenance=False, replaces=(), in_place=False):
     """
+    in_place: when updating, download and replace only the files that differ
+    instead of wiping Kodi (see inplace.py). Falls back to the full install
+    if the build can't be updated that way.
+
+    replaces: ids of retired builds this one takes over from. Coming from one
+    of those counts as an update, so the user's settings are kept.
+
     maintenance=True (publishing devices only): installs the build exactly as
     published - no First Run Setup and no carrying over of the previous
     build's settings - ready to be changed and re-published.
@@ -289,15 +354,17 @@ def install_build(url, name, version, build_id,
 
     installed_id, installed_version = get_installed_info()
 
-    # Same build, first run already finished -> this is an update. Carry the
-    # user's First Run choices over instead of asking them all again.
-    is_update = (not maintenance and installed_id == build_id
+    # Same build (or the retired one it replaces), first run already finished
+    # -> this is an update. Carry the user's First Run choices over instead of
+    # asking them all again.
+    is_update = (not maintenance
+                 and (installed_id == build_id or installed_id in (replaces or ()))
                  and not os.path.exists(updates.FIRSTRUN_FILE))
     carried, pending = ([], firstrun_steps)
     if is_update:
-        carried, pending = updates.plan_same_build_update(build_id, firstrun_steps)
+        carried, pending = updates.plan_same_build_update(installed_id, firstrun_steps)
 
-    if installed_id and installed_id != build_id:
+    if installed_id and installed_id != build_id and not is_update:
         installed_name = BUILD_NAMES.get(installed_id, installed_id)
         if not xbmcgui.Dialog().yesno(
             "Replace Existing Build?",
@@ -307,6 +374,10 @@ def install_build(url, name, version, build_id,
             "Are you sure you want to continue?"
         ):
             return
+
+    if in_place and is_update and update_in_place(
+            url, name, version, build_id, firstrun_steps, extra_headers, carried, pending):
+        return
 
     ok, free_mb, need_mb = has_room_for(size_mb)
     if not ok and not xbmcgui.Dialog().yesno(
@@ -388,11 +459,11 @@ def install_build(url, name, version, build_id,
         else:
             xbmc.log(f"[CutCableWizard] {name} v{version}: no published SHA-256; "
                      "relying on zip CRC check.", xbmc.LOGINFO)
-        with zipfile.ZipFile(zip_path, 'r') as zf:
-            bad_file = zf.testzip()
-        if bad_file:
+        try:
+            transfer.check_zip(zip_path, checksum_verified=bool(expected_sha256))
+        except zipfile.BadZipFile:
             transfer.discard(os.path.join(HOME, "build.zip"))
-            raise zipfile.BadZipFile(f"Corrupt file in zip: {bad_file}")
+            raise
 
         # Different kind of device than the Fire TV the build was made on?
         # Fetch the right Live TV / InputStream add-ons now, before wiping.
@@ -409,7 +480,7 @@ def install_build(url, name, version, build_id,
         saved_favourites = None if maintenance else updates.read_favourites()
         if is_update:
             dp.update(0, "Saving your current setup settings...")
-            keep_state = updates.snapshot_user_settings(carried)
+            keep_state = updates.snapshot_user_settings(carried, build_id)
         wiped = True
         wipe_kodi()
 
@@ -435,67 +506,21 @@ def install_build(url, name, version, build_id,
             dp.update(100, "Installing add-ons for this device...")
             binaries.install(replacements)
 
-        with open(os.path.join(HOME, 'installed_version.txt'), 'w') as f:
-            f.write(f"{build_id}|{version}")
-
         # Admin URL/token live under userdata, which wipe_kodi() removes.
         updates.restore_admin_config(admin_config)
         # Don't let an older wizard bundled in the build replace this one.
         updates.restore_newest_wizard()
-        # Build device's SlyGuy ID / CPU type / last merge time
-        updates.reset_slyguy_device_values()
-
-        if saved_favourites:
-            updates.restore_favourites(saved_favourites)
-            saved_favourites = None
-
         if keep_state is not None:
             dp.update(0, "Restoring your setup settings...")
             updates.restore_user_files(keep_state)
-            updates.write_post_update(keep_state, name, version)
-            updates.write_completed_firstrun(build_id, carried)
-
-        # Gaming builds: unpack IAGL's game database (shipped zipped)
-        updates.repair_iagl_db(progress=lambda m: dp.update(100, m))
-        updates.tune_images()        # smaller cached artwork from the first start
-
-        if maintenance:
-            xbmc.log(f"[CutCableWizard] Maintenance install of {name} v{version}: "
-                     "First Run Setup skipped.", xbmc.LOGINFO)
-        elif keep_state is None or pending:
-            with open(os.path.join(HOME, 'firstrun.txt'), 'w') as f:
-                f.write("pending")
-            steps_to_run = pending if keep_state is not None else firstrun_steps
-            if steps_to_run:
-                with open(FIRSTRUN_STEPS_FILE, 'w') as f:
-                    f.write(','.join(steps_to_run))
+        updates.finish_install(build_id, version, name, keep_state, carried, pending,
+                               firstrun_steps, saved_favourites, maintenance,
+                               progress=lambda m: dp.update(100, m))
 
         dp.close()
         transfer.finish(os.path.join(HOME, "build.zip"))
 
-        if maintenance:
-            done_msg = ("[B]Maintenance install:[/B] First Run Setup is skipped, so the "
-                        "build is exactly as published - ready for your changes and "
-                        "Package & Publish.\n\n"
-                        "You can still run First Run Setup from the wizard menu.")
-        elif keep_state is None:
-            done_msg = ("[B]IMPORTANT:[/B] After you re-open Kodi, please wait "
-                        "approximately 45 seconds for the First Run Setup to begin automatically.")
-        elif pending:
-            done_msg = ("Your previous setup choices will be kept. This version adds "
-                        "new setup steps, so after you re-open Kodi please wait about "
-                        "45 seconds and you will be asked only about those.")
-        else:
-            done_msg = ("Your previous setup choices (device name, weather, accounts, "
-                        "sound, favourites etc.) will be kept - no First Run Setup needed.\n\n"
-                        "After you re-open Kodi, wait about 45 seconds while your "
-                        "settings are re-applied.")
-
-        xbmcgui.Dialog().ok(
-            "Update Complete" if keep_state is not None else "Install Complete",
-            f"[B]{name} v{version}[/B] has been applied!\n\n"
-            "Kodi must now FORCE CLOSE to load the new skin.\n\n" + done_msg
-        )
+        show_installed(name, version, maintenance, keep_state is not None, pending)
         os._exit(1)
 
     except Exception as e:
@@ -533,8 +558,7 @@ def trigger_first_run_setup(manifest):
 
     firstrun_steps = None
     if manifest:
-        builds        = manifest.get('builds', [])
-        current_build = next((b for b in builds if b['id'] == build_id), None)
+        current_build, _retired = updates.find_build(manifest, build_id)
         if current_build:
             firstrun_steps = current_build.get('firstrun_steps')
 
@@ -551,7 +575,7 @@ def trigger_first_run_setup(manifest):
     ):
         return
 
-    for addon_id in ['script.simkl', 'plugin.program.iptv.merge']:
+    for addon_id in ['plugin.program.iptv.merge']:
         xbmc.executeJSONRPC(json.dumps({
             "jsonrpc": "2.0",
             "method": "Addons.SetAddonEnabled",
@@ -575,8 +599,8 @@ def trigger_first_run_setup(manifest):
     xbmcgui.Dialog().ok(
         "First Run Setup Scheduled",
         "Setup has been scheduled.\n\n"
-        "Kodi will now close. After you reopen it, please wait approximately "
-        "45 seconds for the First Run Setup wizard to appear."
+        "Kodi will now close. After you reopen it, First Run Setup starts by "
+        "itself, usually within a minute."
     )
     os._exit(1)
 
@@ -676,7 +700,8 @@ def admin_menu(manifest):
 def find_available_update(manifest):
     """
     Returns (build_dict, installed_version, extra_headers) when a newer version
-    of the installed build is published, otherwise None.
+    of the installed build is published, or when the installed build has been
+    retired in favour of another one. Otherwise None.
 
     The admin build is only checked when an admin URL + token are configured
     and the admin build is the one installed.
@@ -695,34 +720,27 @@ def find_available_update(manifest):
 
     if not manifest:
         return None
-    builds        = manifest.get('builds', [])
-    current_build = next((b for b in builds if b['id'] == build_id), None)
+    current_build, retired = updates.find_build(manifest, build_id)
     if not current_build:
         return None
-    if updates.is_newer(current_build.get('version', ''), installed_version):
+    if retired or updates.is_newer(current_build.get('version', ''), installed_version):
         return current_build, installed_version, None
     return None
 
 
-def check_for_updates(manifest, ask=True):
+def install_available_update(manifest):
+    """
+    Installs the newest version of the installed build. Only used after the
+    user accepts the startup service's "Update Available" prompt, which is the
+    one place that offers updates (the menu heading also shows them).
+    """
     found = find_available_update(manifest)
     if not found:
-        if not ask:
-            xbmcgui.Dialog().ok("No Update Available",
-                                "Your build is already up to date.")
+        xbmcgui.Dialog().ok("No Update Available",
+                            "Your build is already up to date.")
         return
 
-    build, installed_version, extra_headers = found
-    if ask:
-        # Respect "remind me later" for the automatic prompt; the menu heading
-        # still shows the update and Install Build still offers it.
-        if updates.is_snoozed(build['id'], build['version']):
-            return
-        if not updates.prompt_update(build['name'], installed_version,
-                                     build['version'], build.get('changelog')):
-            updates.ask_snooze(build['id'], build['version'])
-            return
-
+    build, _installed_version, extra_headers = found
     install_build(
         url            = build['download_url'],
         name           = build['name'],
@@ -731,7 +749,10 @@ def check_for_updates(manifest, ask=True):
         firstrun_steps = build.get('firstrun_steps'),
         extra_headers  = extra_headers,
         sha256         = build.get('sha256'),
-        size_mb        = build.get('size_mb', 0)
+        size_mb        = build.get('size_mb', 0),
+        replaces       = build.get('replaces'),
+        # "full_updates": true in builds.json goes back to full installs
+        in_place       = not build.get('full_updates')
     )
 
 
@@ -756,8 +777,10 @@ def installed_build_status(manifest, admin_build=None):
         if admin_build and admin_build.get('version_known'):
             latest = admin_build['version']
     else:
-        entry = next((b for b in (manifest or {}).get('builds', [])
-                      if b.get('id') == build_id), None)
+        entry, retired = updates.find_build(manifest, build_id)
+        if retired:
+            return (f"Installed: {BUILD_NAMES.get(build_id, build_id)} v{version}"
+                    f"  [COLOR yellow](replaced by {entry['name']})[/COLOR]")
         name   = entry['name'] if entry else BUILD_NAMES.get(build_id, build_id)
         latest = entry.get('version') if entry else None
 
@@ -768,15 +791,19 @@ def installed_build_status(manifest, admin_build=None):
 
 
 def main_menu():
-    manifest = get_json(MANIFEST_URL)
+    manifest = get_json(updates.MANIFEST_URL)
 
     # Launched from the service's "Update Available" prompt:
     # plugin://plugin.program.cutcablewizard/?action=update
     if 'action=update' in ' '.join(sys.argv[1:]):
-        check_for_updates(manifest, ask=False)
+        install_available_update(manifest)
         return
 
-    admin_build, admin_token = updates.get_admin_build(manifest)
+    # The admin build needs its own GitHub lookup. Only do it before showing the
+    # menu when the heading needs it; otherwise it waits for "Install Build".
+    admin_build = admin_token = None
+    if get_installed_info()[0] == updates.ADMIN_BUILD_ID:
+        admin_build, admin_token = updates.get_admin_build(manifest)
 
     options = ["Install Build", "Fresh Start", "First Run Setup", "Admin Settings"]
     choice  = xbmcgui.Dialog().select(
@@ -784,6 +811,14 @@ def main_menu():
         f"{installed_build_status(manifest, admin_build)}", options)
 
     if choice == 0:
+        if not admin_build and load_admin_settings()[0]:
+            dp = xbmcgui.DialogProgress()
+            dp.create("CutCable Wizard", "Checking for the latest builds...")
+            try:
+                admin_build, admin_token = updates.get_admin_build(manifest)
+            finally:
+                dp.close()
+
         if not manifest and not admin_build:
             xbmcgui.Dialog().ok(
                 "Error",
@@ -814,16 +849,27 @@ def main_menu():
             items.append(item)
 
         sel = xbmcgui.Dialog().select("CutCable Wizard", items, useDetails=True)
-        maintenance = False
+        maintenance = in_place = False
+        ram = updates.device_ram_mb()
+        if (sel != -1 and updates.is_gaming_build(builds[sel])
+                and ram and ram < updates.GAMING_RAM_MB
+                and not xbmcgui.Dialog().yesno(
+                    "Not Enough Memory For Games",
+                    f"[B]{builds[sel]['name']}[/B] needs a device with at least 2 GB of memory. "
+                    f"This one has about {ram / 1024:.1f} GB, so games may crash or not start.\n\n"
+                    "The same build without gaming is recommended. Install anyway?")):
+            sel = -1
         if sel != -1 and updates.load_publish_token():
             # Publishing devices: optionally install the build as-is for editing
-            mode = xbmcgui.Dialog().select("How should this build be installed?", [
-                "Normal install (with First Run Setup)",
-                "Build maintenance - skip First Run Setup (for editing & publishing)",
-            ])
+            modes = ["Normal install (with First Run Setup)",
+                     "Build maintenance - skip First Run Setup (for editing & publishing)"]
+            if get_installed_info()[0] in [builds[sel]['id'], *(builds[sel].get('replaces') or [])]:
+                modes.append("Update - replace only changed files (what users get)")
+            mode = xbmcgui.Dialog().select("How should this build be installed?", modes)
             if mode < 0:
                 sel = -1
             maintenance = (mode == 1)
+            in_place    = (mode == 2)
         if sel != -1:
             selected       = builds[sel]
             is_admin_build = selected['id'] == updates.ADMIN_BUILD_ID
@@ -837,7 +883,9 @@ def main_menu():
                                  if is_admin_build else None,
                 sha256         = selected.get('sha256'),
                 size_mb        = selected.get('size_mb', 0),
-                maintenance    = maintenance
+                maintenance    = maintenance,
+                replaces       = selected.get('replaces'),
+                in_place       = in_place
             )
 
     elif choice == 1:
@@ -855,8 +903,6 @@ def main_menu():
 
     elif choice == 3:
         admin_menu(manifest)
-
-    check_for_updates(manifest)
 
 
 if __name__ == '__main__':

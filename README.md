@@ -19,21 +19,18 @@ running **Kodi 21 (Omega)**.
 
 Each build includes everything in the one above it.
 
-| Build | What's included | Live TV | 3rd-party add-ons | Jellyfin | Retro gaming |
-|---|---|:-:|:-:|:-:|:-:|
-| **CordCutter Base** | Free, verified services only, with Live TV and automatic guide sync | ✅ | | | |
-| **CordCutter Plus** | Base + 3rd-party add-ons for music, sports, kids, movies, TV and premium Live TV | ✅ | ✅ | | |
-| **CordCutter Plus w Gaming** | Plus + retro gaming (IAGL, games from Archive.org) | ✅ | ✅ | | ✅ |
-| **CordCutter Pro** | Plus + Jellyfin (JellyCon) | ✅ | ✅ | ✅ | |
-| **CordCutter Pro w Gaming** | Pro + retro gaming (IAGL, games from Archive.org) | ✅ | ✅ | ✅ | ✅ |
+| Build | What's included | Live TV | 3rd-party add-ons | Retro gaming |
+|---|---|:-:|:-:|:-:|
+| **CordCutter Base** | Free, verified services only, with Live TV and automatic guide sync | ✅ | | |
+| **CordCutter Plus** | Base + 3rd-party add-ons for music, sports, kids, movies, TV and premium Live TV | ✅ | ✅ | |
+| **CordCutter Plus w Gaming** | Plus + retro gaming (IAGL, games from Archive.org) | ✅ | ✅ | ✅ |
 
 **Choosing a build**
 
 - **Gaming builds** need a 4K device with at least **2 GB of RAM**. Don't install them on lower-spec
   hardware (e.g. HD streaming sticks). You'll also need a free **[Archive.org account](https://archive.org/account/signup)**
   during First Run Setup so games can download.
-- **Pro builds** are only useful if you have access to a **self-hosted Jellyfin server**. Otherwise choose Plus.
-- **Xbox:** choose **Plus** or **Pro**. Kodi on Xbox can't run the game emulators, so the gaming builds
+- **Xbox:** choose **Plus**. Kodi on Xbox can't run the game emulators, so the gaming builds
   aren't offered there.
 - Current versions and download sizes are shown in the wizard when you pick a build.
 
@@ -129,7 +126,7 @@ compatibility**. If Google TV hardware goes on sale below onn. prices, it's a so
 
 ## 5. First Run Setup checklist
 
-About **45 seconds** after Kodi reopens, First Run Setup starts automatically. Have these ready:
+First Run Setup starts by itself after Kodi reopens, usually within a minute. Have these ready:
 
 | Step | What you'll need | Builds |
 |---|---|---|
@@ -137,12 +134,22 @@ About **45 seconds** after Kodi reopens, First Run Setup starts automatically. H
 | **Sound** | Whether you listen through the TV's speakers or a soundbar / AV receiver | All |
 | **Weather** | Your city or ZIP code for the home-screen weather | All |
 | **Device name** | A unique name for this device, e.g. `Kodi-LivingRoom` | All |
-| **Simkl** *(optional)* | Your [Simkl](https://simkl.com) account, to track what you've watched | Plus & Pro builds |
-| **JellyCon** | Your Jellyfin server address and login | Pro builds |
 | **Archive.org** | Your [Archive.org](https://archive.org/account/signup) username and password, so games can download | Gaming builds |
 | **Live TV guide sync** | Nothing - runs automatically (about 90 seconds) | All |
 
-The video buffer is sized automatically for your device's memory - there's nothing to set.
+There's nothing to set for performance. Each time a build is installed or updated, the wizard adjusts these
+for the device it's on:
+
+| Device | Video buffer | Menus drawn at | Stored artwork |
+|---|---|---|---|
+| About 1 GB of memory | 64 MB | 720p | Small |
+| 1.5 - 2 GB | 128 MB | 1080p | Small |
+| 3 GB | 192 MB | 1080p | Small |
+| 4 GB or more | 256 MB | 1080p | Large (with 4 GB of free storage) |
+| Xbox | 64 MB | Kodi's default | Small |
+
+Video always plays at full quality; only the menus are affected. On anything other than Android, sound output
+and screen mode are also reset to that device's own defaults.
 
 ### Sound: TV speakers vs. soundbar or receiver
 
@@ -164,9 +171,16 @@ You can run First Run Setup again at any time from the wizard.
 
 - **Update prompts:** when a new version of your build is published, Kodi asks if you'd like to update
   and shows what's new. Choose **Not Now** to be reminded later (tomorrow, 3 days, 1 or 2 weeks).
+- **Small downloads:** an update downloads only the files that changed - usually a few MB instead of the
+  whole build - and replaces just those. If Kodi closes partway through, the update finishes by itself the
+  next time Kodi starts.
+- **Something not working?** Choose **Install Build** and pick your build again. That does a complete, clean
+  re-install and still keeps your setup choices.
 - **Your settings are kept:** updating to a new version of the *same* build keeps your First Run Setup
   choices (device name, weather, logins, sound), so you won't have to redo them. You'll only be
   asked about new setup steps.
+- **Retired builds:** if your build is retired, Kodi tells you and switches you to the build that replaces
+  it, keeping your settings and favourites. (Pro became Plus, and Pro w Gaming became Plus w Gaming.)
 - **Your favourites are kept:** favourites you've added stay when you update or switch builds. When
   switching builds, any favourite for an add-on the new build doesn't include is removed.
   (Fresh Start removes everything, including favourites.)
@@ -318,6 +332,40 @@ token in the included settings that differs from the add-on's own default is bla
 temp files, the wizard's own settings (tokens) and guide data that is rebuilt on the device (EPG files,
 channel thumbnails, guide caches - about 35-40% of a build). Older copies of the build are removed from
 GitHub automatically. After publishing, fetch/pull in GitHub Desktop before editing the repo on your PC.
+
+ReAuthorize puts your sign-ins back on a device after every install, so public builds are cleaned in the zip:
+its settings start fresh, watched-mark choices it made in other add-ons return to their defaults, and any file
+holding a copy of a removed key is left out. This device's network address is removed from SlyGuy's settings.
+
+Backgrounds and icons are made portable in every build published this way: full device paths become
+`special://profile/...` (or `special://home/...` for add-on icons), and an image stored outside Kodi's
+folder is copied into `userdata/backgrounds`. You're warned if a menu image is missing. Builds zipped by
+hand and published from a PC don't get this.
+
+#### How updates are applied
+
+Accepted updates compare the new build's zip with the device and fetch only the parts that differ. Nothing
+extra needs to be published for this. To test it, pick the build under **Install Build** on a device with a
+Publishing Token and choose **Update - replace only changed files**. To go back to full installs for a build
+without releasing a new wizard, add `"full_updates": true` to it in `builds.json`.
+
+#### Pre-publish check
+
+Package & Publish warns if IPTV Merge is switched on, if IPTV Simple never reloads the guide, or if a file
+holds server logins, and can fix each in the zip. Kodi's Version Check is always switched off in builds, and
+add-on screenshots and unused start-up videos are left out.
+
+#### Telling Fire TV users to update Kodi
+
+`"fire_tv_kodi"` at the top of `builds.json` is the Kodi version Fire TV users should have. Those with an older
+one see how to update, at most once a week. Raise it only after testing the builds on that version; remove it
+to stop the notice. Other devices never see it, since a store updates Kodi there.
+
+#### Retiring a build
+
+Remove its entry from `builds.json` and add its `id` to the `"replaces"` list of the build that takes over.
+Devices that have it are switched at their next update check. `"replaces_note"` is an optional extra line
+shown to those users. Devices with a Publishing Token are not switched.
 
 #### From a PC
 

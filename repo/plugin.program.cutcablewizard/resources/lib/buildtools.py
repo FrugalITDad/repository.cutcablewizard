@@ -17,15 +17,15 @@ Security:
   - Public builds leave out the personal-data folders you choose (logins,
     weather location, ...) and have the device name reset.
 """
-import os, re, io, json, ssl, time, base64, shutil, zipfile, hashlib, urllib.request, urllib.parse
-import xbmc, xbmcgui, xbmcvfs
+import os, re, html, json, ssl, time, base64, shutil, zipfile, hashlib, urllib.request, urllib.parse
+import xbmc, xbmcgui
 
 from resources.lib import updates
 
 HOME      = updates.HOME
 WORK_DIR  = os.path.join(HOME, 'cutcable_build')          # outside addons/userdata
 API       = 'https://api.github.com'
-MANIFEST_URL = "https://raw.githubusercontent.com/FrugalITDad/repository.cutcablewizard/main/builds.json"
+MANIFEST_URL = updates.MANIFEST_URL
 
 # Never packaged, for any build
 ALWAYS_EXCLUDE = (
@@ -33,6 +33,9 @@ ALWAYS_EXCLUDE = (
     'addons/temp/',
     'userdata/Thumbnails/',
     f'userdata/addon_data/{updates.ADDON_ID}/',     # admin URL + tokens
+    # ReAuthorize's backup of your sign-ins and this device's ID (only kept
+    # here on devices that allow no other place)
+    'userdata/addon_data/script.module.reauthorize/.reauthorize/',
 )
 SKIP_FILE_NAMES = {'kodi.log', 'kodi.old.log', '.DS_Store', 'Thumbs.db'}
 KEEP_DATABASES  = re.compile(r'^(Addons\d+|ViewModes\d+)\.db$')  # same as existing builds
@@ -60,11 +63,36 @@ REGENERATED_DATA = [re.compile(p) for p in (
     # backup. When iagl.db is missing, IAGL rebuilds it from the backup on
     # first launch, so only the backup needs to ship (saves ~53 MB).
     r'^userdata/addon_data/plugin\.program\.iagl/iagl\.db$',
+    # Mad Titan's / The Loop's ID for this device; each device makes its own
+    r'^userdata/addon_data/plugin\.video\.(madtitansports|the-loop)/user_uuid\.txt$',
+    # This device's YouTube visitor ID; the add-on gets its own
+    r'^userdata/addon_data/plugin\.video\.youtube/session\.json$',
 )]
 
 
 def is_regenerated(rel):
     return any(p.search(rel) for p in REGENERATED_DATA)
+
+
+# Never shown or played on a user's device (~21 MB): add-ons' store screenshots
+# and Aeon Nox's start-up videos, unless the build has a start-up video chosen.
+_SCREENSHOT = re.compile(r'^addons/[^/]+/(.*/)?screenshots?([-_ ]?\d*|/[^/]+)\.(png|jpe?g|webp|gif)$', re.I)
+_INTRO      = re.compile(r'^addons/(skin\.[^/]+)/extras/intro[^/]*\.mp4$', re.I)
+
+
+def is_unused(rel):
+    if _SCREENSHOT.match(rel):
+        return True
+    m = _INTRO.match(rel)
+    if not m:
+        return False
+    try:
+        with open(os.path.join(HOME, 'userdata', 'addon_data', m.group(1), 'settings.xml'),
+                  'r', encoding='utf-8', errors='replace') as f:
+            chosen = re.search(r'<setting id="startupintro"[^>]*>([^<]+)</setting>', f.read(), re.I)
+    except OSError:
+        return False
+    return not chosen
 
 
 # ---------------------------------------------------------------------------
@@ -75,8 +103,9 @@ def is_regenerated(rel):
 # it differs from the add-on's own shipped default (many add-ons ship public
 # API keys). Flagged values are blanked in the zip; they stay on this device.
 SENSITIVE_SETTING_ID = re.compile(
-    r'(token|passw|^pass$|pwd|secret|api_?key|apikey|auth|session|cookie|refresh|'
-    r'username|^user$|_user$|email|login|account|^pin$|device_?id|uuid|serial|client_id)', re.I)
+    r'(token|passw|^pass$|pwd|secret|api[._-]?key|auth|session|cookie|refresh|expires|'
+    r'username|(^|[._-])user(id)?$|e-?mail|login|account|acct|^pin$|device[._-]?id|uuid|serial|'
+    r'client[._-]?id|owner\.stamp)', re.I)
 # Add-ons whose credential settings have short, non-obvious names
 KNOWN_CREDENTIAL_SETTINGS = {
     'plugin.program.iagl': {'ia_u', 'ia_p', 'discord_username', 'discord_user_id',
@@ -84,9 +113,292 @@ KNOWN_CREDENTIAL_SETTINGS = {
 }
 _SETTINGS_FILE = re.compile(r'^userdata/addon_data/([^/]+)/settings\.xml$')
 _SETTING_EL    = re.compile(r'<setting\s+id="([^"]+)"([^>]*?)(?:/>|>(.*?)</setting>)', re.S)
+_DEFAULT_OLD   = re.compile(r'<setting\b(?=[^>]*\bid="([^"]+)")(?=[^>]*\bdefault="([^"]*)")')
+_DEFAULT_NEW   = re.compile(r'<setting\b[^>]*\bid="([^"]+)"[^>]*>(?:(?!</setting>).)*?<default>([^<]*)</default>', re.S)
 _TRIVIAL       = {'', 'true', 'false', '0', '1', '-1', 'none', 'null', 'default'}
 _SECRET_TEXT   = re.compile(rb'(github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9]{30,}|'
                             rb'-----BEGIN [A-Z ]*PRIVATE KEY-----|Bearer\s+[A-Za-z0-9._\-]{20,})')
+
+
+# ReAuthorize shares your sign-ins with other add-ons and puts them back after
+# every install, so they are on any device you have signed in on. Its own button
+# for builders closes Kodi, and they return at the next start - so public builds
+# get the same clean-up in the zip instead.
+REAUTHORIZE_SETTINGS = 'userdata/addon_data/script.module.reauthorize/settings.xml'
+SLYGUY_DB            = 'userdata/addon_data/script.module.slyguy/settings.db'
+
+
+def clean_account_addons(files):
+    """
+    Public builds only. Returns (rewrites {rel: bytes}, blank {rel: {setting: add-on}}):
+      - ReAuthorize's settings start fresh (all sign-ins, keys, owner stamp);
+      - "keep watched marks on Trakt/MDBList" choices it made in other add-ons
+        go back to their defaults, since users aren't signed in;
+      - SlyGuy's settings lose this device's network address and CPU type.
+    """
+    paths = {rel: full for full, rel, _size in files}
+    rewrites, blank = {}, {}
+    if REAUTHORIZE_SETTINGS in paths:
+        with open(paths[REAUTHORIZE_SETTINGS], 'r', encoding='utf-8', errors='replace') as f:
+            text = f.read()
+        m = re.search(r'<setting id="pickers\.state"[^>]*>([^<]*)</setting>', text)
+        if m and m.group(1).strip():
+            try:
+                chosen = json.loads(html.unescape(m.group(1))).get('set') or {}
+                for key in chosen:
+                    addon_id, setting = key.split('|', 1)
+                    rel = f'userdata/addon_data/{addon_id}/settings.xml'
+                    if rel in paths:
+                        blank.setdefault(rel, {}).update({setting: addon_id, setting + '.name': addon_id})
+            except Exception as e:
+                log(f"Could not read ReAuthorize's watched-mark choices: {e}", xbmc.LOGWARNING)
+        rewrites[REAUTHORIZE_SETTINGS] = b'<settings version="2">\n</settings>\n'
+    if SLYGUY_DB in paths:
+        rewrites[SLYGUY_DB] = _clean_slyguy(paths[SLYGUY_DB])
+    return rewrites, blank
+
+
+def _clean_slyguy(path):
+    import sqlite3
+    os.makedirs(WORK_DIR, exist_ok=True)
+    tmp = os.path.join(WORK_DIR, 'slyguy_clean.db')
+    try:
+        os.remove(tmp)
+    except FileNotFoundError:
+        pass
+    src, dst = sqlite3.connect(path, timeout=10), sqlite3.connect(tmp)
+    try:
+        src.backup(dst)
+        for addon_id, key in updates.SLYGUY_DEVICE_VALUES:
+            dst.execute("DELETE FROM settings WHERE addon_id=? AND key=?", (addon_id, key))
+        dst.commit()
+        dst.execute("PRAGMA journal_mode=DELETE")
+        dst.execute("VACUUM")                          # deleted values don't stay in the file
+    finally:
+        src.close()
+        dst.close()
+    with open(tmp, 'rb') as f:
+        data = f.read()
+    os.remove(tmp)
+    return data
+
+
+# ---------------------------------------------------------------------------
+# Pre-publish check
+# ---------------------------------------------------------------------------
+IPTV_MERGE     = 'plugin.program.iptv.merge'
+VERSION_CHECK  = 'service.xbmc.versioncheck'     # replaced by the wizard's own notice
+_PVR_INSTANCE  = re.compile(r'^userdata/addon_data/pvr\.iptvsimple/instance-settings-\d+\.xml$')
+_ADDONS_DB     = re.compile(r'^userdata/Database/Addons\d+\.db$')
+PVR_REFRESH_MINUTES = 120        # the most IPTV Simple allows; every refresh reloads the whole guide
+_LOGIN_IN_URL  = re.compile(rb'[?&]username=[^&\s"\'<]+&(?:amp;)?password=[^&\s"\'<]+', re.I)
+_LOGIN_COLUMNS = ('password', 'passwd', 'pass', 'pwd', 'credentials', 'mac')   # some servers use a MAC as the login
+
+
+def _read_db(path):
+    import sqlite3
+    con = sqlite3.connect('file:' + urllib.parse.quote(path) + '?mode=ro', uri=True, timeout=10)
+    try:
+        con.execute("SELECT name FROM sqlite_master").fetchall()
+        return con
+    except sqlite3.OperationalError:     # e.g. unmerged changes that can't be read read-only
+        con.close()
+        return sqlite3.connect(path, timeout=10)
+
+
+def _enabled_addons(files):
+    """{add-on id: enabled} from Kodi's add-on database."""
+    for full, rel, _size in files:
+        if _ADDONS_DB.match(rel):
+            try:
+                con = _read_db(full)
+                try:
+                    return dict(con.execute("SELECT addonID, enabled FROM installed"))
+                finally:
+                    con.close()
+            except Exception as e:
+                log(f"Check: could not read {rel}: {e}", xbmc.LOGWARNING)
+    return {}
+
+
+def disable_in_build(files, addon_ids):
+    """{rel: bytes} of the add-on database with these add-ons switched off."""
+    import sqlite3
+    out = {}
+    os.makedirs(WORK_DIR, exist_ok=True)
+    for full, rel, _size in files:
+        if not _ADDONS_DB.match(rel):
+            continue
+        tmp = os.path.join(WORK_DIR, 'addons_edit.db')
+        if os.path.exists(tmp):
+            os.remove(tmp)
+        src, dst = sqlite3.connect(full, timeout=10), sqlite3.connect(tmp)
+        try:
+            src.backup(dst)
+            for addon_id in addon_ids:           # disabledReason 1 = switched off by the user
+                dst.execute("UPDATE installed SET enabled=0, disabledReason=1 WHERE addonID=?", (addon_id,))
+            dst.commit()
+            dst.execute("PRAGMA journal_mode=DELETE")
+        finally:
+            src.close()
+            dst.close()
+        with open(tmp, 'rb') as f:
+            out[rel] = f.read()
+        os.remove(tmp)
+    return out
+
+
+def _pvr_refresh_off(files):
+    """[(full, rel)] of IPTV Merge's IPTV Simple entries that never reload the guide."""
+    found = []
+    for full, rel, _size in files:
+        if _PVR_INSTANCE.match(rel):
+            with open(full, 'r', encoding='utf-8', errors='replace') as f:
+                text = f.read()
+            mode = re.search(r'<setting id="m3uRefreshMode"[^>]*>(\d+)<', text)
+            if '127.0.0.1' in text and (not mode or mode.group(1) == '0'):
+                found.append((full, rel))
+    return found
+
+
+def _turn_on_refresh(path):
+    with open(path, 'r', encoding='utf-8', errors='replace') as f:
+        text = f.read()
+    for key, value in (('m3uRefreshMode', 1), ('m3uRefreshIntervalMins', PVR_REFRESH_MINUTES)):
+        line = f'<setting id="{key}">{value}</setting>'
+        text, found = re.subn(rf'<setting id="{key}"(?:[^>]*/>|[^>]*>[^<]*</setting>)', line, text)
+        if not found:
+            text = text.replace('</settings>', f'    {line}\n</settings>')
+    return text.encode('utf-8')
+
+
+def find_server_logins(files):
+    """{rel: number of logins} for add-on data files that hold server user names and passwords."""
+    found = {}
+    for full, rel, size in files:
+        if not rel.startswith('userdata/addon_data/') or _SETTINGS_FILE.match(rel):
+            continue
+        try:
+            with open(full, 'rb') as f:
+                head = f.read(16)
+            if head == b'SQLite format 3\0':
+                con, count = _read_db(full), 0
+                try:
+                    tables = [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+                    # Logins, not the channels listed under each of them
+                    for table in tables:
+                        q = table.replace('"', '""')
+                        cols = {r[1].lower(): r[1] for r in con.execute(f'PRAGMA table_info("{q}")')}
+                        if 'stream_url' in cols or 'stream_id' in cols:
+                            continue
+                        filled = ' OR '.join(f"\"{cols[c]}\" NOT IN ('', '[]', '{{}}')"
+                                             for c in _LOGIN_COLUMNS if c in cols)
+                        if filled:
+                            count += con.execute(f'SELECT COUNT(*) FROM "{q}" WHERE {filled}').fetchone()[0]
+                finally:
+                    con.close()
+            elif size < 5 * 1048576 and rel.lower().endswith(('.json', '.txt', '.xml', '.m3u', '.m3u8', '.ini')):
+                with open(full, 'rb') as f:
+                    count = len(set(_LOGIN_IN_URL.findall(f.read())))
+            else:
+                continue
+            if count:
+                found[rel] = count
+        except Exception as e:
+            log(f"Check: could not look inside {rel}: {e}", xbmc.LOGWARNING)
+    return found
+
+
+def pre_publish_check(files, public):
+    """
+    Looks for things that are easy to forget on the build device and asks what
+    to do. Fixes are made in the zip only. Returns (rewrites {rel: bytes},
+    [files to leave out], [notes for the summary]) or raises Cancelled.
+    """
+    dialog = xbmcgui.Dialog()
+    rewrites, leave_out, notes, problems = {}, [], [], []
+    enabled  = _enabled_addons(files)
+    turn_off = [VERSION_CHECK] if enabled.get(VERSION_CHECK) else []
+
+    merge_on = bool(enabled.get(IPTV_MERGE))
+    if merge_on:
+        problems.append("IPTV Merge is switched on. It would start building the guide before First Run Setup.")
+    refresh_off = _pvr_refresh_off(files)
+    if refresh_off:
+        problems.append("IPTV Simple never reloads the guide, so listings run out if Kodi is left on.")
+    if problems:
+        answer = dialog.yesnocustom("Pre-publish Check", "\n\n".join(problems), "Publish as is",
+                                    nolabel="Cancel", yeslabel="Fix in the build")
+        if answer not in (1, 2):
+            raise Cancelled()
+        if answer == 1:
+            if merge_on:
+                turn_off.append(IPTV_MERGE)
+            for full, rel in refresh_off:
+                rewrites[rel] = _turn_on_refresh(full)
+            notes.append("Live TV settings fixed in the build")
+        else:
+            notes.append("[COLOR yellow]Live TV warnings ignored[/COLOR]")
+
+    logins = find_server_logins(files) if public else {}
+    if logins:
+        lines = [f"{rel.split('addon_data/')[1]}: {n}" for rel, n in logins.items()]
+        answer = dialog.yesnocustom(
+            "Server Logins Found",
+            f"These files hold {sum(logins.values())} server logins, which anyone could "
+            "download:\n  - " + "\n  - ".join(lines[:6]) + ("\n  - ..." if len(lines) > 6 else "") +
+            "\nWithout them, those add-ons start with empty lists.",
+            "Publish them", nolabel="Cancel", yeslabel="Leave out")
+        if answer not in (1, 2):
+            raise Cancelled()
+        if answer == 1:
+            leave_out = list(logins)
+            notes.append(f"Server logins left out: {len(logins)} file(s)")
+        else:
+            notes.append("[COLOR yellow]Server logins are included[/COLOR]")
+
+    if turn_off:
+        rewrites.update(disable_in_build(files, turn_off))
+    if not (problems or logins):
+        notes.append("Pre-publish check: no problems found")
+    log(f"Pre-publish check: {problems}, logins in {list(logins)}, switched off in the build: {turn_off}")
+    return rewrites, leave_out, notes
+
+
+def find_copies(files, blank, skip=()):
+    """
+    Files that hold a copy of a removed key or token somewhere else (caches,
+    databases, ...). Returns [rel].
+    """
+    paths, secrets = {rel: full for full, rel, _size in files}, set()
+    for rel, ids in {**blank, REAUTHORIZE_SETTINGS: None}.items():
+        if rel not in paths:
+            continue
+        with open(paths[rel], 'r', encoding='utf-8', errors='replace') as f:
+            for m in _SETTING_EL.finditer(f.read()):
+                value = html.unescape((m.group(3) or '').strip())
+                if (ids is None or m.group(1) in ids) and len(value) >= 16 and ' ' not in value \
+                        and SENSITIVE_SETTING_ID.search(m.group(1)) and 'client' not in m.group(1):
+                    secrets.add(value.encode('utf-8'))
+    found = []
+    if secrets:
+        for full, rel, size in files:
+            if rel.startswith('userdata/') and rel not in blank and rel not in skip and size < 20 * 1048576:
+                try:
+                    with open(full, 'rb') as f:
+                        data = f.read()
+                except OSError:
+                    continue
+                if any(s in data for s in secrets):
+                    found.append(rel)
+    return found
+
+
+def _own_defaults(text):
+    """{setting id: the add-on's default} from its settings definition."""
+    out = dict(_DEFAULT_NEW.findall(text))
+    out.update(_DEFAULT_OLD.findall(text))
+    return out
 
 
 def find_personal_data(files):
@@ -95,6 +407,8 @@ def find_personal_data(files):
     """
     blank, secret_files = {}, []
     for full, rel, size in files:
+        if rel == REAUTHORIZE_SETTINGS:             # replaced as a whole
+            continue
         m = _SETTINGS_FILE.match(rel)
         if m:
             addon_id = m.group(1)
@@ -110,13 +424,16 @@ def find_personal_data(files):
             except OSError:
                 defaults = ''
             known = KNOWN_CREDENTIAL_SETTINGS.get(addon_id, set())
+            own   = _own_defaults(defaults)
             for sm in _SETTING_EL.finditer(text):
                 sid, value = sm.group(1), (sm.group(3) or '').strip()
                 if value.lower() in _TRIVIAL or (value.isdigit() and len(value) <= 2):
                     continue
                 if not (sid in known or SENSITIVE_SETTING_ID.search(sid)):
                     continue
-                if value in defaults:           # the add-on's own shipped default
+                # The add-on's own shipped default. Short values ("yes") appear in
+                # any definition by chance, so those must be this setting's default.
+                if value == own.get(sid) or (len(value) >= 16 and value in defaults):
                     continue
                 blank.setdefault(rel, {})[sid] = addon_id
             continue
@@ -133,10 +450,165 @@ def find_personal_data(files):
 
 
 def _blank_settings(xml_bytes, setting_ids):
+    """Takes the settings out, so Kodi uses the add-on's own default for each."""
     text = xml_bytes.decode('utf-8', errors='replace')
-    def repl(m):
-        return f'<setting id="{m.group(1)}" default="true" />' if m.group(1) in setting_ids else m.group(0)
-    return _SETTING_EL.sub(repl, text).encode('utf-8')
+    return re.sub(r'[ \t]*' + _SETTING_EL.pattern + r'[ \t]*\r?\n?',
+                  lambda m: '' if m.group(1) in setting_ids else m.group(0),
+                  text, flags=re.S).encode('utf-8')
+
+
+# ---------------------------------------------------------------------------
+# Portable artwork paths (all builds)
+# ---------------------------------------------------------------------------
+# A background or icon picked on this device can be saved with its full path
+# (/storage/emulated/0/.../.kodi/userdata/backgrounds/x.jpg), which doesn't
+# exist on other devices. In the zip these become special:// paths:
+#   .kodi/userdata/...        -> special://profile/...
+#   .kodi/addons/... , media  -> special://home/...
+#   image outside Kodi's folder -> copied to userdata/backgrounds in the zip
+# Nothing on this device is changed.
+_ARTWORK_FILES = re.compile(
+    r'^(userdata/addon_data/script\.skinshortcuts/[^/]+\.(DATA\.xml|properties)'
+    r'|userdata/addon_data/skin\.[^/]+/settings\.xml'
+    r'|userdata/favourites\.xml'
+    r'|addons/skin\.[^/]+/(.+/)?script-skinshortcuts-includes\.xml)$')
+_SHORTCUT_HASHES = re.compile(r'^userdata/addon_data/script\.skinshortcuts/[^/]+\.hash$')
+_ROOTS     = r'(?:storage|sdcard|data|mnt|home|root|var|Users)'
+_PLAIN_CH  = r"""[^/<>"'|\r\n]"""
+_PLAIN     = re.compile(r'(?<![\w:/.%])/' + _ROOTS + r'/(?:' + _PLAIN_CH + r'+/)*?\.kodi/'
+                        r'(userdata/|(?=addons/|media/))')
+# The same inside image://... and plugin://...?icon=... (URL-encoded)
+_ENC_CH    = r"""(?:(?!%2f)[^/<>"'|&\r\n])"""
+_ENCODED   = re.compile(r'(?<![\w.%])%2f' + _ROOTS + r'%2f(?:' + _ENC_CH + r'+%2f)*?\.kodi%2f'
+                        r'(userdata%2f|(?=addons%2f|media%2f))', re.I)
+_IMAGE_EXT = r'\.(?:jpe?g|png|gif|webp|bmp)'
+_OUTSIDE   = re.compile(r'(?<![\w:/.%])/' + _ROOTS + r'/(?:' + _PLAIN_CH + r'+/)*?'
+                        + _PLAIN_CH + r'+?' + _IMAGE_EXT + r'(?![\w.])', re.I)
+_OUTSIDE_ENC = re.compile(r'(?<![\w.%])%2f' + _ROOTS + r'%2f(?:' + _ENC_CH + r'+%2f)*?'
+                          + _ENC_CH + r'+?' + _IMAGE_EXT + r'(?![\w.])', re.I)
+_PROFILE_IMAGE = re.compile(r'special://profile/([^<>"|\r\n]+?' + _IMAGE_EXT + r')(?![\w.])', re.I)
+
+
+def _enc(text):
+    """URL-encodes the way Kodi does (lower-case hex)."""
+    return re.sub(r'%[0-9A-F]{2}', lambda m: m.group(0).lower(), urllib.parse.quote(text, safe="-_.!()"))
+
+
+def _portable_text(text, outside):
+    """
+    Returns (new text, number of paths changed). `outside(path)` is called for
+    images outside Kodi's folder and returns the special:// path to use, or None.
+    """
+    count = 0
+
+    def plain(m):
+        nonlocal count
+        count += 1
+        return 'special://profile/' if m.group(1) else 'special://home/'
+
+    def encoded(m):
+        nonlocal count
+        count += 1
+        return _enc('special://profile/' if m.group(1) else 'special://home/')
+
+    def outside_plain(m):
+        nonlocal count
+        new = outside(m.group(0).replace('&amp;', '&'))
+        if not new:
+            return m.group(0)
+        count += 1
+        return new.replace('&', '&amp;') if '&amp;' in m.group(0) else new
+
+    def outside_encoded(m):
+        nonlocal count
+        new = outside(urllib.parse.unquote(m.group(0)))
+        if not new:
+            return m.group(0)
+        count += 1
+        return _enc(new)
+
+    text = _ENCODED.sub(encoded, _PLAIN.sub(plain, text))
+    text = text.replace('special://home/userdata/', 'special://profile/')
+    return _OUTSIDE_ENC.sub(outside_encoded, _OUTSIDE.sub(outside_plain, text)), count
+
+
+def make_artwork_portable(files, active_skin=None):
+    """
+    Works out the changes needed so artwork paths work on every device.
+    Returns {'rewrites': {rel: new bytes}, 'extra': files to add (as in
+    collect()), 'count': paths changed, 'missing': images that won't be in the
+    build (only those the skin in use shows)}.
+    """
+    present  = {rel for _full, rel, _size in files}
+    rewrites, extra, by_path, missing, total = {}, [], {}, set(), 0
+
+    def in_use(rel):
+        """False for menus left over from a skin that isn't the active one."""
+        m = re.search(r'/(skin\.[^/]+)', rel)
+        return not (m and active_skin) or m.group(1).startswith(active_skin)
+
+    def bundle(path):
+        if path in by_path:
+            return by_path[path]
+        result = None
+        if os.path.isfile(path):
+            stem, ext = os.path.splitext(os.path.basename(path))
+            name, n = stem + ext, 1
+            while f'userdata/backgrounds/{name}' in present:
+                n += 1
+                name = f'{stem}-{n}{ext}'
+            rel = f'userdata/backgrounds/{name}'
+            present.add(rel)
+            extra.append((path, rel, os.path.getsize(path)))
+            result = f'special://profile/backgrounds/{name}'
+        by_path[path] = result
+        return result
+
+    for full, rel, _size in files:
+        if not _ARTWORK_FILES.match(rel):
+            continue
+        try:
+            with open(full, 'r', encoding='utf-8', newline='') as f:
+                text = f.read()
+        except (OSError, UnicodeDecodeError) as e:
+            log(f"Artwork paths: could not read {rel}: {e}", xbmc.LOGWARNING)
+            continue
+        new, count = _portable_text(text, bundle)
+        if new != text:
+            rewrites[rel] = new.encode('utf-8')
+            total += count
+        if in_use(rel):
+            # Setting names like "skinshortcuts-background-<image>" can be left
+            # over from menu items that no longer exist; nothing shows those.
+            new = re.sub(r'id="skinshortcuts-[^"]*"', '', new)
+            missing.update(m.group(0) for m in _OUTSIDE.finditer(new))
+            missing.update(urllib.parse.unquote(m.group(0)) for m in _OUTSIDE_ENC.finditer(new))
+            missing.update('special://profile/' + p for p in _PROFILE_IMAGE.findall(new)
+                           if 'userdata/' + p.replace('&amp;', '&') not in present)
+
+    # Skin Shortcuts keeps a checksum of each menu file and rebuilds all menus
+    # on the next start if one doesn't match, so update those as well.
+    if rewrites:
+        for full, rel, _size in files:
+            if not _SHORTCUT_HASHES.match(rel):
+                continue
+            try:
+                with open(full, 'r', encoding='utf-8') as f:
+                    entries = json.load(f)
+                for entry in entries:
+                    key, value = entry[0], entry[1]
+                    if key == '::SKINBOOL::':           # setting names contain the image path
+                        entry[1] = [_portable_text(v, bundle)[0] if isinstance(v, str) else v
+                                    for v in value]
+                    elif value and '/.kodi/' in key:
+                        inside = key.split('/.kodi/', 1)[1]
+                        if inside in rewrites:
+                            entry[1] = hashlib.md5(rewrites[inside]).hexdigest()
+                rewrites[rel] = json.dumps(entries, indent=4).encode('utf-8')
+            except Exception as e:
+                log(f"Artwork paths: could not update {rel}: {e}; menus will be rebuilt "
+                    "on first start.", xbmc.LOGWARNING)
+    return {'rewrites': rewrites, 'extra': extra, 'count': total, 'missing': sorted(missing)}
 
 
 # Already-compressed files are stored, everything else deflated (faster on Fire TV)
@@ -451,6 +923,8 @@ def collect(excluded_addon_data, stats=None):
                     size = os.path.getsize(full)
                 except OSError:
                     continue
+                if is_unused(rel):
+                    continue
                 if is_regenerated(rel):
                     if stats is not None:
                         stats['skipped_files'] += 1
@@ -506,12 +980,13 @@ def _clean_guisettings(xml_bytes, public):
     return text.encode('utf-8')
 
 
-def make_zip(zip_path, dirs, files, total, public, progress=None, blank=None):
+def make_zip(zip_path, dirs, files, total, public, progress=None, blank=None, rewrites=None):
     """
     Writes the build zip. progress(done_bytes, total_bytes, label) -> False to cancel.
     blank: {rel: {setting_id, ...}} values to blank in those settings files.
+    rewrites: {rel: bytes} contents to use instead of the file on this device.
     """
-    blank = blank or {}
+    blank, rewrites = blank or {}, rewrites or {}
     os.makedirs(os.path.dirname(zip_path), exist_ok=True)
     done, skipped = 0, []
     try:
@@ -525,9 +1000,12 @@ def make_zip(zip_path, dirs, files, total, public, progress=None, blank=None):
                 ext   = os.path.splitext(rel)[1].lower()
                 ctype = zipfile.ZIP_STORED if ext in STORE_EXT else zipfile.ZIP_DEFLATED
                 try:
-                    if rel == 'userdata/guisettings.xml' or rel in blank:
-                        with open(full, 'rb') as f:
-                            data = f.read()
+                    if rel == 'userdata/guisettings.xml' or rel in blank or rel in rewrites:
+                        if rel in rewrites:
+                            data = rewrites[rel]
+                        else:
+                            with open(full, 'rb') as f:
+                                data = f.read()
                         if rel == 'userdata/guisettings.xml':
                             data = _clean_guisettings(data, public)
                         if rel in blank:
@@ -797,10 +1275,23 @@ def package_and_publish(manifest):
     stats = {}
     dirs, files, total = collect(excluded, stats)
 
+    try:
+        checked, leave_out, notes = pre_publish_check(files, t['public'])
+    except Cancelled:
+        return
+    if leave_out:
+        gone   = set(leave_out)
+        total -= sum(sz for _, rel, sz in files if rel in gone)
+        files  = [x for x in files if x[1] not in gone]
+
     # Public builds: blank any logins/keys/tokens found in included settings
-    blank = {}
+    blank, cleaned = {}, {}
     if t['public']:
         blank, secret_files = find_personal_data(files)
+        cleaned, choices = clean_account_addons(files)
+        secret_files += [r for r in find_copies(files, blank, cleaned) if r not in secret_files]
+        for rel, ids in choices.items():
+            blank.setdefault(rel, {}).update(ids)
         if blank or secret_files:
             found = [f"{list(v.values())[0]}: {', '.join(sorted(v))}" for v in blank.values()]
             found += [f"{rel.split('addon_data/')[-1]} (whole file)" for rel in secret_files]
@@ -816,6 +1307,25 @@ def package_and_publish(manifest):
                 drop = set(secret_files)
                 total -= sum(sz for _, rel, sz in files if rel in drop)
                 files = [x for x in files if x[1] not in drop]
+
+    # Backgrounds and icons: make sure their paths work on every device
+    _ok, skin = updates.get_kodi_setting('lookandfeel.skin')
+    art = make_artwork_portable(files, skin)
+    if art['extra']:
+        files += art['extra']
+        total += sum(sz for _, _, sz in art['extra'])
+        if 'userdata/backgrounds/' not in dirs:
+            dirs.append('userdata/backgrounds/')
+    log(f"Artwork paths: {art['count']} changed, {len(art['extra'])} image(s) added, "
+        f"missing: {art['missing']}")
+    if art['missing'] and not dialog.yesno(
+            "Missing Artwork",
+            "The menus use these images, but they won't be in the build, so they would be "
+            "blank on other devices:\n\n  - " + "\n  - ".join(art['missing'][:8])
+            + ("\n  - ..." if len(art['missing']) > 8 else ""),
+            nolabel="Cancel", yeslabel="Publish anyway"):
+        return
+
     free = shutil.disk_usage(HOME).free
     need = int(total * 0.85) + 100 * 1048576
     if free < need and not dialog.yesno(
@@ -831,6 +1341,12 @@ def package_and_publish(manifest):
                   if stats.get('skipped_bytes') else "")
                + (f"Left out: {', '.join(excluded)}\n" if excluded else "")
                + (f"Personal data removed: {sum(len(v) for v in blank.values())} setting(s)\n" if blank else "")
+               + ''.join(f"{n}\n" for n in notes)
+               + ("ReAuthorize reset: none of your sign-ins are included\n"
+                  if REAUTHORIZE_SETTINGS in cleaned else "")
+               + (f"Background/icon paths made portable: {art['count']}\n" if art['count'] else "")
+               + (f"Images copied into the build: "
+                  f"{', '.join(os.path.basename(r) for _, r, _ in art['extra'])}\n" if art['extra'] else "")
                + (f"What's new:\n" + '\n'.join(f"  {l}" for l in changelog.splitlines()) + "\n" if changelog else "")
                + ("Device name reset to 'Kodi'.\n" if t['public'] else
                   "[COLOR yellow]Admin build: logins are included; goes to your PRIVATE repo.[/COLOR]\n")
@@ -851,7 +1367,7 @@ def package_and_publish(manifest):
         return not dp.iscanceled()
 
     try:
-        zip_size = make_zip(zip_path, dirs, files, total, t['public'], zprog, blank)
+        zip_size = make_zip(zip_path, dirs, files, total, t['public'], zprog, blank, {**checked, **cleaned, **art['rewrites']})
     except Cancelled:
         dp.close()
         dialog.ok("Package & Publish", "Cancelled. Nothing was uploaded.")

@@ -1,43 +1,29 @@
-import xbmc, xbmcgui, xbmcaddon, xbmcvfs, os, json, time, ssl, urllib.request
-from resources.lib import updates
+import xbmc, xbmcgui, xbmcvfs, os, json, time
+from resources.lib import updates, inplace
 
 # ---------------------------------------------------------------------------
 # Constants
 # ---------------------------------------------------------------------------
-ADDON      = xbmcaddon.Addon()
 HOME       = xbmcvfs.translatePath("special://home/")
 
-MANIFEST_URL        = "https://raw.githubusercontent.com/FrugalITDad/repository.cutcablewizard/main/builds.json"
-FIRSTRUN_FILE       = os.path.join(HOME, 'firstrun.txt')
-INSTALLED_FILE      = os.path.join(HOME, 'installed_version.txt')
-FIRSTRUN_STEPS_FILE = os.path.join(HOME, 'firstrun_steps.txt')
+FIRSTRUN_FILE       = updates.FIRSTRUN_FILE
+FIRSTRUN_STEPS_FILE = updates.FIRSTRUN_STEPS_FILE
 
-# Seconds to wait after boot before starting First Run Setup.
-# Gives Aeon Nox Silvo time to finish building its menu shortcuts.
-FIRSTRUN_BOOT_DELAY = 45
+# How long to wait after boot before showing any setup dialog (seconds).
+# On every start Aeon Nox Silvo runs Skin Shortcuts, which rebuilds the menus
+# if needed and then reloads the skin - and a reload closes any open dialog.
+BOOT_MIN_WAIT    = 15     # never start sooner than this
+BOOT_QUIET       = 8      # menu check finished, and nothing going on for this long
+BOOT_NORMAL_WAIT = 45     # used when the menu check wasn't seen
+BOOT_MAX_WAIT    = 180    # menus were being built: stop waiting after this
 
 
 # ---------------------------------------------------------------------------
 # Shared Helpers
 # ---------------------------------------------------------------------------
-def set_kodi_setting(setting, value):
-    xbmc.executeJSONRPC(json.dumps({
-        "jsonrpc": "2.0",
-        "method": "Settings.SetSettingValue",
-        "params": {"setting": setting, "value": value},
-        "id": 1
-    }))
-
-
-def try_set_kodi_setting(setting, value):
-    """Like set_kodi_setting, but returns True only if Kodi accepted it."""
-    try:
-        reply = json.loads(xbmc.executeJSONRPC(json.dumps({
-            "jsonrpc": "2.0", "method": "Settings.SetSettingValue",
-            "params": {"setting": setting, "value": value}, "id": 1})))
-        return 'error' not in reply
-    except Exception:
-        return False
+set_kodi_setting   = updates.set_kodi_setting
+get_json           = updates.get_json
+get_installed_info = updates.get_installed_info
 
 
 def enable_addon(addon_id):
@@ -86,140 +72,12 @@ def is_skin_busy(monitor):
     )
 
 
-def is_non_home_window_active():
-    """Returns True when any window other than the Kodi home screen is active."""
-    return not xbmc.getCondVisibility("Window.IsActive(home)")
-
-
 def wait_for_settings_dialog(monitor):
     """Block until the addon settings dialog is dismissed."""
     xbmc.sleep(2000)
     while xbmc.getCondVisibility("Window.IsActive(addonsettings)"):
         if monitor.waitForAbort(1):
             break
-
-
-def wait_for_simkl_auth(monitor, step_label):
-    """
-    Simkl-specific auth wait.
-
-    Phase 1 — wait for the settings window to close.
-    Phase 2 — poll briefly for any follow-on auth modal to appear and clear.
-    Phase 3 — show a confirmation prompt so the user controls when setup continues,
-               allowing time to complete simkl.com/activate in a browser.
-    """
-    xbmc.sleep(2000)
-    while xbmc.getCondVisibility("Window.IsActive(addonsettings)"):
-        if monitor.waitForAbort(1):
-            return
-
-    auth_appeared = False
-    for _ in range(16):
-        if monitor.abortRequested():
-            return
-        if xbmc.getCondVisibility("System.HasModalDialog(true)"):
-            auth_appeared = True
-            break
-        xbmc.sleep(500)
-
-    if auth_appeared:
-        elapsed = 0
-        while elapsed < 300:
-            if not xbmc.getCondVisibility("System.HasModalDialog(true)"):
-                break
-            if monitor.waitForAbort(2):
-                return
-            elapsed += 2
-
-    xbmcgui.Dialog().ok(
-        step_label,
-        "Simkl settings have closed.\n\n"
-        "If you still need to authorize at [B]simkl.com/activate[/B] "
-        "in your browser, do that now.\n\n"
-        "Tap [B]OK[/B] when you are ready to continue setup."
-    )
-
-
-def wait_for_external_window(monitor, timeout_appear=10, timeout_close=300):
-    """
-    Generic wait for an asynchronously launched window (RunPlugin, RunAddon).
-
-    Phase 1 — polls every 500ms for up to `timeout_appear` seconds waiting
-               for any non-home window to become active. Checks programs
-               window, modal dialogs, and any non-home window so the detection
-               works regardless of how the addon renders.
-    Phase 2 — once the window is detected, waits for all activity to clear
-               before returning, with a 500ms grace period to avoid false
-               exits during internal page transitions.
-
-    Returns True if a window appeared and closed, False if it never appeared.
-    """
-    # Phase 1: wait for the window to appear
-    appeared  = False
-    intervals = timeout_appear * 2  # 500ms polling
-    for _ in range(intervals):
-        if monitor.abortRequested():
-            return False
-        if (xbmc.getCondVisibility("Window.IsActive(programs)") or
-                xbmc.getCondVisibility("System.HasModalDialog(true)") or
-                is_non_home_window_active()):
-            appeared = True
-            break
-        xbmc.sleep(500)
-
-    if not appeared:
-        return False
-
-    # Phase 2: wait for everything to clear
-    elapsed = 0
-    while elapsed < timeout_close:
-        if monitor.abortRequested():
-            break
-        prog_active  = xbmc.getCondVisibility("Window.IsActive(programs)")
-        modal_active = xbmc.getCondVisibility("System.HasModalDialog(true)")
-        non_home     = is_non_home_window_active()
-        if not (prog_active or modal_active or non_home):
-            # Grace period — confirm the clear isn't a transient gap
-            xbmc.sleep(500)
-            if not (xbmc.getCondVisibility("Window.IsActive(programs)") or
-                    xbmc.getCondVisibility("System.HasModalDialog(true)") or
-                    is_non_home_window_active()):
-                break
-        if monitor.waitForAbort(1):
-            break
-        elapsed += 1
-
-    return True
-
-
-def get_json(url):
-    try:
-        req = urllib.request.Request(url, headers={'User-Agent': 'Kodi-Wizard'})
-        with urllib.request.urlopen(req, context=updates.ssl_context(), timeout=15) as r:
-            return json.loads(r.read().decode('utf-8'))
-    except Exception as e:
-        if updates.is_cert_error(e):
-            xbmc.log(f"[CutCableWizard] Certificate check failed for {url}: {e}", xbmc.LOGWARNING)
-        return None
-
-
-def get_installed_info():
-    """
-    Returns (build_id, version) from installed_version.txt.
-    File format: build_id|version
-    Returns (None, None) when no recognised build is installed.
-    """
-    if not os.path.exists(INSTALLED_FILE):
-        return None, None
-    try:
-        with open(INSTALLED_FILE, 'r') as f:
-            data = f.read().strip()
-        if '|' in data:
-            build_id, version = data.split('|', 1)
-            return build_id.strip(), version.strip()
-    except Exception:
-        pass
-    return None, None
 
 
 # ---------------------------------------------------------------------------
@@ -368,8 +226,11 @@ def fix_platform_addons(monitor):
     the official Kodi repository. Settings in addon_data are left untouched.
     Returns True if anything was changed.
     """
+    if updates.platform_check_done():
+        return False
     bad = updates.find_incompatible_addons()
     if not bad:
+        updates.mark_platform_checked()
         return False
     _tags, device = updates.this_platform()
     names = [updates.FRIENDLY_ADDON_NAMES.get(a, a) for a in bad]
@@ -425,9 +286,43 @@ def fix_platform_addons(monitor):
 # ---------------------------------------------------------------------------
 # Post-Update Restore
 # ---------------------------------------------------------------------------
+def is_menu_building():
+    """True while Skin Shortcuts checks or rebuilds the skin's menus."""
+    return xbmcgui.Window(10000).getProperty("skinshortcuts-isrunning") == "True"
+
+
+def wait_for_menus(monitor):
+    """
+    Waits until Skin Shortcuts has finished and the screen has been quiet for
+    BOOT_QUIET seconds. If it is never seen running, waits BOOT_NORMAL_WAIT.
+    Returns False on abort.
+    """
+    started = time.monotonic()
+    quiet_since, seen = started, False
+    while True:
+        now      = time.monotonic()
+        building = is_menu_building()
+        seen     = seen or building
+        if building or is_skin_busy(monitor):
+            quiet_since = now
+        elapsed = now - started
+        if seen and elapsed >= BOOT_MIN_WAIT and now - quiet_since >= BOOT_QUIET:
+            break
+        if elapsed >= (BOOT_MAX_WAIT if seen else BOOT_NORMAL_WAIT):
+            break
+        if monitor.waitForAbort(0.25):
+            return False
+    xbmc.log(f"[CutCableWizard] Boot wait: {int(elapsed)}s (menu check "
+             f"{'seen' if seen else 'not seen'}).", xbmc.LOGINFO)
+    return True
+
+
 def wait_for_boot(monitor):
-    """Boot delay + wait for skin/busy/modal dialogs. Returns False on abort."""
-    if monitor.waitForAbort(FIRSTRUN_BOOT_DELAY):
+    """
+    Waits for the skin's menus, then for busy states and any dialog an add-on
+    opened at startup (e.g. a login), up to 10 minutes. Returns False on abort.
+    """
+    if not wait_for_menus(monitor):
         return False
     while is_skin_busy(monitor):
         if monitor.waitForAbort(5):
@@ -437,6 +332,9 @@ def wait_for_boot(monitor):
         if monitor.waitForAbort(2):
             return False
         waited += 2
+        if waited % 30 == 0:
+            xbmc.log(f"[CutCableWizard] Boot wait: a dialog is still open ({waited}s).",
+                     xbmc.LOGINFO)
     return True
 
 
@@ -460,8 +358,10 @@ def apply_post_update(monitor, standalone):
         fix_platform_addons(monitor)
 
     for key, value in state.get('settings', {}).items():
-        try_set_kodi_setting(key, value)
+        set_kodi_setting(key, value)
         xbmc.log(f"[CutCableWizard] Post-update: restored setting {key}", xbmc.LOGINFO)
+    if state.get('settings', {}).get(updates.SUBTITLE_SETTING) == 'none':
+        updates.set_auto_subtitle_search(False)     # the build ships with it on
 
     for addon_id, enabled in state.get('addons', {}).items():
         if is_addon_present(addon_id):
@@ -474,7 +374,7 @@ def apply_post_update(monitor, standalone):
     xbmc.log("[CutCableWizard] Post-update restore complete.", xbmc.LOGINFO)
 
     if standalone:
-        xbmc.executebuiltin('SaveSceneSettings')
+        updates.save_kodi_settings()
         xbmcgui.Dialog().ok(
             "Update Complete",
             f"[B]{state.get('name', 'Your build')} v{state.get('version', '')}[/B] "
@@ -493,7 +393,7 @@ def read_firstrun_steps():
     or None if the file does not exist (meaning run all steps).
 
     Step names used in run_first_time_setup():
-      subtitles, audio, weather, device_name, simkl, jellycon, iagl, iptv_sync
+      subtitles, audio, weather, device_name, iagl, iptv_sync
     ('buffer' is retired: the video buffer is now set automatically.)
     """
     if not os.path.exists(FIRSTRUN_STEPS_FILE):
@@ -518,40 +418,8 @@ def run_first_time_setup(monitor):
     The step counter (X/Y) is computed from the active steps.
     """
 
-    # ── Wait for Aeon Nox Silvo to finish building menu shortcuts ─────────
-    xbmc.log("[CutCableWizard] First Run: waiting 45s for skin to settle.", xbmc.LOGINFO)
-    if monitor.waitForAbort(FIRSTRUN_BOOT_DELAY):
+    if not wait_for_boot(monitor) or not os.path.exists(FIRSTRUN_FILE):
         return
-
-    if not os.path.exists(FIRSTRUN_FILE):
-        return
-
-    # ── Wait for any busy/loading states to clear ─────────────────────────
-    while is_skin_busy(monitor):
-        if monitor.waitForAbort(5):
-            return
-
-    # ── Wait for any addon auth prompts to clear ──────────────────────────
-    # Some addons (e.g. JellyCon) show a login dialog immediately on boot.
-    # Hold setup back until the screen is clear. 10 minute ceiling handles
-    # slow logins; logs every 30s so it is visible in the Kodi log.
-    AUTH_WAIT_CEILING = 600
-    auth_wait_elapsed = 0
-    while xbmc.getCondVisibility("System.HasModalDialog(true)"):
-        if monitor.waitForAbort(2):
-            return
-        auth_wait_elapsed += 2
-        if auth_wait_elapsed % 30 == 0:
-            xbmc.log(
-                f"[CutCableWizard] First Run: waiting for modal dialog to clear "
-                f"({auth_wait_elapsed}s elapsed).", xbmc.LOGINFO
-            )
-        if auth_wait_elapsed >= AUTH_WAIT_CEILING:
-            xbmc.log(
-                "[CutCableWizard] First Run: modal dialog wait exceeded 10 minutes, "
-                "proceeding anyway.", xbmc.LOGWARNING
-            )
-            break
 
     xbmc.executebuiltin('ReplaceWindow(10000)')
     dialog = xbmcgui.Dialog()
@@ -600,11 +468,12 @@ def run_first_time_setup(monitor):
 
     # ── Step: Subtitles ───────────────────────────────────────────────────
     if 'subtitles' in active:
-        if dialog.yesno(
+        want = dialog.yesno(
             f"Setup ({n('subtitles')}/{total}): Subtitles",
-            "Enable automatic subtitles?"
-        ):
-            set_kodi_setting("subtitles.enabled", True)
+            "Show subtitles automatically?")
+        if not updates.set_subtitles(want):
+            xbmc.log("[CutCableWizard] Subtitles: Kodi did not accept the change.",
+                     xbmc.LOGWARNING)
 
     mark_done('subtitles')
 
@@ -624,10 +493,10 @@ def run_first_time_setup(monitor):
         if choice == 0:
             set_kodi_setting("audiooutput.passthrough", False)
         elif choice == 1:
-            ok = try_set_kodi_setting("audiooutput.passthrough", True)
+            ok = set_kodi_setting("audiooutput.passthrough", True)
             if ok:
-                try_set_kodi_setting("audiooutput.ac3passthrough", True)
-                try_set_kodi_setting("audiooutput.ac3transcode", True)
+                set_kodi_setting("audiooutput.ac3passthrough", True)
+                set_kodi_setting("audiooutput.ac3transcode", True)
                 dialog.ok(title,
                           "Surround sound is on.\n\n"
                           "If a video ever plays with [B]no sound[/B], go to Settings > "
@@ -641,6 +510,8 @@ def run_first_time_setup(monitor):
 
     mark_done('audio')
 
+    weather_opened = False
+
     # ── Step: Weather ─────────────────────────────────────────────────────
     if 'weather' in active:
         if dialog.yesno(
@@ -653,6 +524,7 @@ def run_first_time_setup(monitor):
                 "Enter your [B]zip code[/B] or [B]city name[/B] in the "
                 "location field, then close settings to continue."
             )
+            weather_opened = True
             xbmc.executebuiltin("Addon.OpenSettings(weather.multi)")
             wait_for_settings_dialog(monitor)
 
@@ -678,51 +550,6 @@ def run_first_time_setup(monitor):
             set_kodi_setting("services.devicename", name)
 
     mark_done('device_name')
-
-    # ── Step: Simkl ───────────────────────────────────────────────────────
-    # Enable if accepted so it launches correctly. Disable if declined so
-    # it does not prompt on every Kodi boot.
-    if 'simkl' in active:
-        if is_addon_present("script.simkl"):
-            step_label = f"Setup ({n('simkl')}/{total}): Simkl"
-            if dialog.yesno(
-                step_label,
-                "Would you like to authorize your Simkl account?\n\n"
-                "Simkl tracks your watched movies, TV shows, and anime."
-            ):
-                enable_addon("script.simkl")
-                xbmc.sleep(1000)
-                xbmc.executebuiltin("Addon.OpenSettings(script.simkl)")
-                wait_for_simkl_auth(monitor, step_label)
-            else:
-                disable_addon("script.simkl")
-        else:
-            xbmc.log("[CutCableWizard] script.simkl not found – skipping.", xbmc.LOGINFO)
-
-    mark_done('simkl')
-
-    # ── Step: JellyCon ────────────────────────────────────────────────────
-    if 'jellycon' in active:
-        if is_addon_present("plugin.video.jellycon"):
-            if dialog.yesno(
-                f"Setup ({n('jellycon')}/{total}): JellyCon",
-                "Would you like to connect to your Jellyfin server?\n\n"
-                "Have your Jellyfin server address and login credentials ready."
-            ):
-                enable_addon("plugin.video.jellycon")
-                xbmc.sleep(1000)
-                dialog.ok(
-                    "JellyCon Setup",
-                    "The JellyCon settings will now open.\n\n"
-                    "Enter your [B]Jellyfin server address[/B] and sign in "
-                    "with your credentials, then close settings to continue."
-                )
-                xbmc.executebuiltin("Addon.OpenSettings(plugin.video.jellycon)")
-                wait_for_settings_dialog(monitor)
-        else:
-            xbmc.log("[CutCableWizard] plugin.video.jellycon not found – skipping.", xbmc.LOGINFO)
-
-    mark_done('jellycon')
 
     # ── Step: IAGL Archive.org ────────────────────────────────────────────
     if 'iagl' in active:
@@ -766,12 +593,12 @@ def run_first_time_setup(monitor):
         except Exception:
             pass
 
-    xbmc.executebuiltin('SaveSceneSettings')
+    updates.save_kodi_settings()
     dialog.ok(
         "Setup Complete",
         "Your CordCutter build is fully configured and ready to use!\n\n"
-        "[B]Note:[/B] Your weather location will not appear until the next "
-        "time you restart Kodi.\n\n"
+        + ("[B]Note:[/B] Your weather location will not appear until the next "
+           "time you restart Kodi.\n\n" if weather_opened else "") +
         "Enjoy your new setup."
     )
     xbmc.log("[CutCableWizard] First Run setup complete.", xbmc.LOGINFO)
@@ -793,6 +620,30 @@ def is_busy_for_prompt():
             os.path.exists(updates.POST_UPDATE_FILE))
 
 
+def move_to_replacement(old_id, new_build):
+    """
+    The installed build is no longer published: tells the user and starts the
+    switch to the build that replaces it, keeping their settings. There is no
+    "later" choice; if the download is cancelled or fails, this runs again at
+    the next check. Devices used for publishing are left alone.
+    """
+    if updates.load_publish_token():
+        xbmc.log(f"[CutCableWizard] '{old_id}' was replaced by '{new_build['id']}'; not "
+                 "switching because this device has a Publishing Token.", xbmc.LOGINFO)
+        return
+    xbmc.log(f"[CutCableWizard] '{old_id}' was replaced by '{new_build['id']}'; switching.",
+             xbmc.LOGINFO)
+    note = (new_build.get('replaces_note') or '').strip()
+    xbmcgui.Dialog().ok(
+        "Your Build Is Changing",
+        f"Your current build has been retired. This device will now switch to "
+        f"[B]{new_build['name']}[/B].\n\n"
+        "Your setup settings and favourites will be kept."
+        + (f"\n\n{note}" if note else ""))
+    xbmc.executebuiltin("RunPlugin(plugin://plugin.program.cutcablewizard/?action=update)")
+    return True
+
+
 def run_update_check():
     """
     Prompts the user if a newer version of their installed build is published.
@@ -800,6 +651,7 @@ def run_update_check():
     against its private GitHub releases, but only when an admin URL + token
     are configured on this device AND the admin build is installed.
     Runs silently on any failure.
+    Returns True if an update was started.
     """
     build_id, installed_version = get_installed_info()
     if not build_id or not installed_version:
@@ -823,16 +675,17 @@ def run_update_check():
         latest_version = latest['version']
         changelog      = latest.get('changelog', '')
     else:
-        manifest = get_json(MANIFEST_URL)
+        manifest = get_json(updates.MANIFEST_URL)
         if not manifest:
             xbmc.log("[CutCableWizard] Update check: could not reach manifest.", xbmc.LOGWARNING)
             return
 
-        builds        = manifest.get('builds', [])
-        current_build = next((b for b in builds if b['id'] == build_id), None)
+        current_build, retired = updates.find_build(manifest, build_id)
         if not current_build:
             xbmc.log(f"[CutCableWizard] Update check: build '{build_id}' not found in manifest.", xbmc.LOGWARNING)
             return
+        if retired:
+            return move_to_replacement(build_id, current_build)
         build_name     = current_build['name']
         latest_version = current_build.get('version', '')
         changelog      = current_build.get('changelog', '')
@@ -854,45 +707,101 @@ def run_update_check():
         # Goes straight to the update instead of the wizard's main menu.
         updates.clear_snooze()
         xbmc.executebuiltin("RunPlugin(plugin://plugin.program.cutcablewizard/?action=update)")
+        return True
     else:
         updates.ask_snooze(build_id, latest_version)
+
+
+def check_all():
+    """Build update first; the Fire TV "update Kodi" notice only if none was started."""
+    if not run_update_check() and updates.kodi_notice_due():
+        updates.show_kodi_notice(get_json(updates.MANIFEST_URL))
 
 
 # ---------------------------------------------------------------------------
 # Service Entry Point
 # ---------------------------------------------------------------------------
+def finish_interrupted_update(monitor):
+    """
+    Kodi closed while an update was being applied: carries on from the journal
+    (see inplace.py), then closes Kodi so it starts with the finished build.
+    """
+    journal = inplace.read_journal()
+    if not journal:
+        return
+    name = f"{journal['finish']['name']} v{journal['finish']['version']}"
+    attempt = journal.get('attempts', 0) + 1
+    xbmc.log(f"[CutCableWizard] Finishing the interrupted update to {name} "
+             f"(attempt {attempt}).", xbmc.LOGINFO)
+    if attempt > inplace.MAX_ATTEMPTS:
+        inplace.discard()
+        xbmcgui.Dialog().ok(
+            "Update Not Finished",
+            f"The update to [B]{name}[/B] could not be completed on this device.\n\n"
+            "Please open the CutCable Wizard and choose [B]Install Build[/B] to install it again.")
+        return
+    journal['attempts'] = attempt
+    inplace.write_journal(journal)
+    if not wait_for_menus(monitor):
+        return
+
+    dp = xbmcgui.DialogProgress()
+    dp.create("Finishing Your Update", name)
+    try:
+        inplace.apply(journal, lambda pct, note: dp.update(pct, note))
+    except Exception as e:
+        dp.close()
+        xbmc.log(f"[CutCableWizard] Interrupted update failed again: {e!r}", xbmc.LOGWARNING)
+        xbmcgui.Dialog().ok("Update Not Finished",
+                            f"The update to [B]{name}[/B] stopped: {e}\n\n"
+                            "It will be tried again the next time Kodi starts.")
+        return
+    dp.close()
+    xbmcgui.Dialog().ok(
+        "Update Complete",
+        f"Kodi closed during the update to [B]{name}[/B], so it has been finished now.\n\n"
+        "Kodi will close once more. After you re-open it, please wait up to a minute while "
+        "your settings are re-applied.")
+    os._exit(1)
+
+
 def run_service():
     monitor = xbmc.Monitor()
     xbmc.log("[CutCableWizard] Service started.", xbmc.LOGINFO)
+    finish_interrupted_update(monitor)
 
     # Gaming builds: make sure IAGL's game database is unpacked (does nothing
     # once it exists, so this only ever runs once per install)
     updates.repair_iagl_db()
 
     # Size Kodi's video buffer for this device's RAM (once per install)
-    updates.tune_cache()
+    buffer_set = updates.tune_cache()
+    last_check = time.time()
 
     if os.path.exists(FIRSTRUN_FILE):
         run_first_time_setup(monitor)
     elif os.path.exists(updates.POST_UPDATE_FILE):
         apply_post_update(monitor, standalone=True)
-    elif not monitor.waitForAbort(15):
-        # Repairs devices that got a build made for another device type
-        # (does nothing on a matching device such as a Fire TV).
-        if updates.find_incompatible_addons() and wait_for_boot(monitor):
+    elif wait_for_boot(monitor):
+        if buffer_set:
+            updates.save_kodi_settings()
+        if is_busy_for_prompt():
+            last_check = 0            # something is playing: check once it's idle
+        else:
+            # Repairs devices that got a build made for another device type
+            # (checked once per installed build).
             fix_platform_addons(monitor)
-        run_update_check()
+            check_all()
 
     # Re-check every 24h while Kodi stays open. Checks that come due during
     # playback (or while setup is running) wait for the next idle moment.
-    last_check = time.time()
     while not monitor.waitForAbort(300):
         if time.time() - last_check < UPDATE_CHECK_INTERVAL:
             continue
         if is_busy_for_prompt():
             continue
         last_check = time.time()
-        run_update_check()
+        check_all()
 
     xbmc.log("[CutCableWizard] Service stopped.", xbmc.LOGINFO)
 

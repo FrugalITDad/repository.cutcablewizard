@@ -14,7 +14,7 @@ mirror it redirects to must match it. Anything that can't be fetched or
 verified is left for the startup repair in service.py (which asks Kodi to
 install it).
 """
-import os, re, gzip, json, base64, shutil, hashlib, zipfile, urllib.request, urllib.error
+import os, re, gzip, base64, shutil, hashlib, zipfile, urllib.request, urllib.error
 import xbmc
 
 from resources.lib import updates
@@ -147,8 +147,9 @@ def _download_verified(url, dest, sha256_hex):
 # ---------------------------------------------------------------------------
 # Public API used by install_build()
 # ---------------------------------------------------------------------------
-def prepare(build_zip_path, progress=None):
+def prepare(build_zip_path, progress=None, skip=()):
     """
+    skip: add-on ids that need no replacement.
     Call after the build zip is downloaded and BEFORE wiping. Downloads a
     verified replacement for each incompatible compiled add-on.
     Returns (replacements {addon_id: local_zip}, not_replaced [addon_id]).
@@ -157,7 +158,7 @@ def prepare(build_zip_path, progress=None):
     replacements, not_replaced = {}, []
     try:
         with zipfile.ZipFile(build_zip_path) as zf:
-            needed = incompatible_in_zip(zf)
+            needed = [n for n in incompatible_in_zip(zf) if n[0] not in skip]
     except Exception as e:
         log(f"Could not inspect build for compiled add-ons: {e}", xbmc.LOGWARNING)
         return replacements, not_replaced
