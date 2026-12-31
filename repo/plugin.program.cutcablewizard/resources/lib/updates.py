@@ -19,7 +19,7 @@ MANIFEST_URL  = ("https://raw.githubusercontent.com/FrugalITDad/"
 
 ADMIN_BUILD_ID      = 'cordcutter_admin'
 ADMIN_BUILD_NAME    = 'CordCutter Admin'
-ADMIN_DEFAULT_STEPS = ['audio', 'device_name', 'iptv_sync']
+ADMIN_DEFAULT_STEPS = ['audio', 'device_name', 'iptv_sync', 'reauthorize']
 ADMIN_CONFIG_FILE   = os.path.join(ADDON_PROFILE, 'admin_config.json')
 # admin_config.json relative to HOME, so it can be carried through a wipe
 ADMIN_CONFIG_REL    = os.path.join('userdata', 'addon_data', ADDON_ID, 'admin_config.json')
@@ -42,7 +42,7 @@ STATE_FILES = ['firstrun.txt', 'firstrun_steps.txt', 'last_update_check.txt',
 # Canonical order of First Run steps (must match service.run_first_time_setup)
 # ('buffer' was retired in 2.11: on Kodi 21 the video buffer is set
 #  automatically by tune_cache(); builds that still list it are ignored.)
-ALL_STEPS = ['subtitles', 'audio', 'weather', 'device_name', 'iagl', 'iptv_sync']
+ALL_STEPS = ['subtitles', 'audio', 'weather', 'device_name', 'iagl', 'iptv_sync', 'reauthorize']
 
 # Not part of First Run Setup, but someone may have turned these on and signed
 # in by hand. If enabled, their login and enabled state survive an update of a
@@ -69,6 +69,7 @@ STEP_PRESERVE = {
     'weather':     {'paths': ['userdata/addon_data/weather.multi']},
     'iagl':        {'paths': ['userdata/addon_data/plugin.program.iagl']},
     # iptv_sync has nothing to capture; it is simply re-run after the update.
+    # reauthorize neither: ReAuthorize keeps its own backup outside the build.
 }
 
 

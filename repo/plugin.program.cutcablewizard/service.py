@@ -1,4 +1,4 @@
-import xbmc, xbmcgui, xbmcvfs, os, json, time
+import xbmc, xbmcaddon, xbmcgui, xbmcvfs, os, json, time
 from resources.lib import updates, inplace, pvr
 
 # ---------------------------------------------------------------------------
@@ -393,7 +393,7 @@ def read_firstrun_steps():
     or None if the file does not exist (meaning run all steps).
 
     Step names used in run_first_time_setup():
-      subtitles, audio, weather, device_name, iagl, iptv_sync
+      subtitles, audio, weather, device_name, iagl, iptv_sync, reauthorize
     ('buffer' is retired: the video buffer is now set automatically.)
     """
     if not os.path.exists(FIRSTRUN_STEPS_FILE):
@@ -405,6 +405,44 @@ def read_firstrun_steps():
         return steps if steps else None
     except Exception:
         return None
+
+
+REAUTHORIZE = 'script.module.reauthorize'
+# The setting ReAuthorize fills in for each service you're signed in to
+REAUTHORIZE_SIGNINS = {
+    'realdebrid.token': 'Real-Debrid', 'premiumize.token': 'Premiumize', 'alldebrid.token': 'AllDebrid',
+    'torbox.token': 'TorBox', 'easydebrid.token': 'Easy Debrid', 'offcloud.token': 'OffCloud',
+    'debridlink.token': 'Debrid-Link', 'linksnappy.username': 'Linksnappy', 'easynews.username': 'Easynews',
+    'trakt.token': 'Trakt', 'simkl.token': 'Simkl', 'mdb.api.key': 'MDBList', 'tmdb.api.key': 'TMDB',
+}
+
+
+def reauthorize_signins():
+    """Names of the services ReAuthorize is signed in to on this device."""
+    try:
+        addon = xbmcaddon.Addon(REAUTHORIZE)
+        return [name for key, name in REAUTHORIZE_SIGNINS.items() if addon.getSetting(key).strip()]
+    except Exception as e:
+        xbmc.log(f"[CutCableWizard] Could not read ReAuthorize's sign-ins: {e}", xbmc.LOGWARNING)
+        return []
+
+
+def open_reauthorize(title):
+    """
+    The last thing First Run Setup does. ReAuthorize closes and re-opens its
+    screen around every sign-in, so nothing here waits for it to be finished.
+    """
+    dialog, signed_in = xbmcgui.Dialog(), reauthorize_signins()
+    if signed_in:
+        if not dialog.yesno(title,
+                            f"Already signed in: [B]{', '.join(signed_in)}[/B].\n\n"
+                            "Open ReAuthorize to check them or add more?"):
+            return
+    else:
+        dialog.ok(title,
+                  "ReAuthorize will open now. Sign in to each of your services there, not inside the "
+                  "individual add-ons.\n\nPress Back when you're done.")
+    xbmc.executebuiltin(f'RunScript({REAUTHORIZE})')
 
 
 def run_first_time_setup(monitor):
@@ -435,6 +473,8 @@ def run_first_time_setup(monitor):
 
     allowed = read_firstrun_steps()
     active  = [s for s in ALL_STEPS if allowed is None or s in allowed]
+    if 'reauthorize' in active and not is_addon_present(REAUTHORIZE):
+        active.remove('reauthorize')
     total   = len(active)
 
     build_id_now, _ = get_installed_info()
@@ -599,9 +639,13 @@ def run_first_time_setup(monitor):
         "Your CordCutter build is fully configured and ready to use!\n\n"
         + ("[B]Note:[/B] Your weather location will not appear until the next "
            "time you restart Kodi.\n\n" if weather_opened else "") +
-        "Enjoy your new setup."
+        ("One last thing: your sign-ins." if 'reauthorize' in active else "Enjoy your new setup.")
     )
     xbmc.log("[CutCableWizard] First Run setup complete.", xbmc.LOGINFO)
+
+    # ── Step: Sign-ins (last, after everything else is saved) ─────────────
+    if 'reauthorize' in active:
+        open_reauthorize(f"Setup ({n('reauthorize')}/{total}): Sign-ins")
 
 
 # ---------------------------------------------------------------------------

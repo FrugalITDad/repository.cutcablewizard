@@ -136,6 +136,7 @@ First Run Setup starts by itself after Kodi reopens, usually within a minute. Ha
 | **Device name** | A unique name for this device, e.g. `Kodi-LivingRoom` | All |
 | **Archive.org** | Your [Archive.org](https://archive.org/account/signup) username and password, so games can download | Gaming builds |
 | **Live TV guide sync** | Nothing - runs automatically (about 90 seconds) | All |
+| **Sign-ins** | ReAuthorize opens so you can sign in to your services | Admin |
 
 There's nothing to set for performance. Each time a build is installed or updated, the wizard adjusts these
 for the device it's on:
