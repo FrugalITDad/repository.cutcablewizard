@@ -182,6 +182,8 @@ You can run First Run Setup again at any time from the wizard.
   asked about new setup steps.
 - **Retired builds:** if your build is retired, Kodi tells you and switches you to the build that replaces
   it, keeping your settings and favourites. (Pro became Plus, and Pro w Gaming became Plus w Gaming.)
+- **Your screen calibration is kept:** if you've adjusted the picture to fit your TV (Video calibration, or the
+  skin's Zoom), it stays through updates, new installs, switching builds and Fresh Start.
 - **Your favourites are kept:** favourites you've added stay when you update or switch builds. When
   switching builds, any favourite for an add-on the new build doesn't include is removed.
   (Fresh Start removes everything, including favourites.)
@@ -329,7 +331,8 @@ is entered one line at a time (leave an entry empty to finish).
 Public builds leave out the addon settings you tick (logins, weather location - your choice is
 remembered per build), reset the device name, and run a privacy check: any login, password, key or
 token in the included settings that differs from the add-on's own default is blanked in the zip
-(it stays on the device). Every build also gets a fresh Kodi device ID. Every build leaves out thumbnails, package caches,
+(it stays on the device). Every build also gets a fresh Kodi device ID and leaves
+out this device's screen calibration. Every build leaves out thumbnails, package caches,
 temp files, the wizard's own settings (tokens) and guide data that is rebuilt on the device (EPG files,
 channel thumbnails, guide caches - about 35-40% of a build). Older copies of the build are removed from
 GitHub automatically. After publishing, fetch/pull in GitHub Desktop before editing the repo on your PC.

@@ -1278,6 +1278,110 @@ def tune_for_device():
     return profile
 
 
+# ---------------------------------------------------------------------------
+# Screen calibration (Settings > System > Display > Video calibration)
+# ---------------------------------------------------------------------------
+# It belongs to the TV, not the build, so every install keeps it: Kodi saves it
+# at the end of guisettings.xml, per screen mode, which a build replaces.
+# "Zoom" (Interface > Skin) is kept with it; it is used for the same purpose.
+_RESOLUTIONS_RE   = re.compile(r'<resolutions\s*/>|<resolutions>.*?</resolutions>', re.S)
+CALIBRATION_STASH = os.path.join(HOME, 'screen_calibration.json')   # not removed by a wipe
+_MENU_LIMITS      = {'720': (1280, 720), '1080': (1920, 1080)}
+
+
+def _setting_value(text, key):
+    m = re.search(r'<setting id="' + re.escape(key) + r'"[^>]*>([^<]*)</setting>', text)
+    return m.group(1).strip() if m else ''
+
+
+def read_calibration(stash=False):
+    """
+    This device's calibration, or None if it was never calibrated. Call before
+    the build's guisettings.xml replaces the current one. stash=True also keeps
+    a copy outside userdata, in case the install fails after Kodi was cleared.
+    """
+    try:
+        with open(GUISETTINGS, 'r', encoding='utf-8') as f:
+            text = f.read()
+        block = _RESOLUTIONS_RE.search(text)
+        block = block.group(0) if block and '<resolution>' in block.group(0) else ''
+        zoom  = _setting_value(text, 'lookandfeel.skinzoom')
+        saved = {'resolutions': block, 'zoom': zoom if zoom not in ('', '0') else '', 'menu': None}
+        if block:
+            ET.fromstring(block)
+            # The size Kodi draws menus at now; calibration is in those pixels
+            limit = _setting_value(text, 'videoscreen.limitgui')
+            if xbmc.getCondVisibility('System.Platform.Android'):
+                saved['menu'] = _MENU_LIMITS.get(limit) or (
+                    (0, 0) if limit == '9999' else (xbmcgui.getScreenWidth(), xbmcgui.getScreenHeight()))
+        if block or saved['zoom']:
+            if stash:
+                with open(CALIBRATION_STASH, 'w', encoding='utf-8') as f:
+                    json.dump(saved, f)
+            return saved
+    except Exception as e:
+        log(f"Could not read the screen calibration: {e}", xbmc.LOGWARNING)
+    try:                                               # left by an install that failed
+        with open(CALIBRATION_STASH, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    except Exception:
+        return None
+
+
+def _rescale(block, old_menu, new_menu):
+    """
+    Calibration is stored in menu pixels, so it is converted if the install
+    changed the size menus are drawn at. (0, 0) means no limit.
+    """
+    root = ET.fromstring(block)
+    for res in root.findall('resolution'):
+        m = re.match(r'(\d+)x(\d+)', res.findtext('description') or '')
+        if not m:
+            continue
+        screen = int(m.group(1)), int(m.group(2))
+        (old_w, old_h), (new_w, new_h) = (
+            tuple(min(s, limit or s) for s, limit in zip(screen, menu)) for menu in (old_menu, new_menu))
+        for path, old, new in (('overscan/left', old_w, new_w), ('overscan/right', old_w, new_w),
+                               ('overscan/top', old_h, new_h), ('overscan/bottom', old_h, new_h),
+                               ('subtitles', old_h, new_h)):
+            item = res.find(path)
+            if item is not None and old != new:
+                item.text = str(round(int(item.text) * new / old))
+    return ET.tostring(root, encoding='unicode')
+
+
+def restore_calibration(saved):
+    """Call AFTER tune_for_device(), which sets the menu size, and before Kodi restarts."""
+    if not saved:
+        return
+    try:
+        with open(GUISETTINGS, 'r', encoding='utf-8') as f:
+            text = f.read()
+        block, close = saved.get('resolutions'), text.rfind('</settings>')
+        if close < 0:
+            return
+        if block:
+            if saved.get('menu'):
+                limit = _setting_value(text, 'videoscreen.limitgui')
+                new   = _MENU_LIMITS.get(limit) or ((0, 0) if limit == '9999' else saved['menu'])
+                block = _rescale(block, saved['menu'], new)
+            text, found = _RESOLUTIONS_RE.subn(lambda _m: block, text, count=1)
+            if not found:
+                text = text[:close] + f'    {block}\n' + text[close:]
+        if saved.get('zoom'):
+            line = f'<setting id="lookandfeel.skinzoom">{int(saved["zoom"])}</setting>'
+            text, found = _setting_re('lookandfeel.skinzoom').subn(line, text)
+            if not found:
+                close = text.rfind('</settings>')
+                text = text[:close] + f'    {line}\n' + text[close:]
+        _write_xml(GUISETTINGS, text)
+        log("Screen calibration kept.")
+        if os.path.exists(CALIBRATION_STASH):
+            os.remove(CALIBRATION_STASH)
+    except Exception as e:
+        log(f"Could not put the screen calibration back: {e}", xbmc.LOGWARNING)
+
+
 def clear_state_files():
     for name in STATE_FILES:
         try:
@@ -1287,7 +1391,8 @@ def clear_state_files():
 
 
 def finish_install(build_id, version, name, keep_state, carried, pending,
-                   firstrun_steps, favourites, maintenance=False, progress=None):
+                   firstrun_steps, favourites, maintenance=False, progress=None,
+                   calibration=None):
     """
     The last steps of every install, after the build's files are in place.
     keep_state is None for a new install (First Run Setup will run); otherwise
@@ -1305,6 +1410,7 @@ def finish_install(build_id, version, name, keep_state, carried, pending,
     # Gaming builds: unpack IAGL's game database (shipped zipped)
     repair_iagl_db(progress=progress)
     tune_for_device()            # buffer, menu size, artwork, sound output
+    restore_calibration(calibration)
 
     if maintenance:
         log(f"Maintenance install of {name} v{version}: First Run Setup skipped.")

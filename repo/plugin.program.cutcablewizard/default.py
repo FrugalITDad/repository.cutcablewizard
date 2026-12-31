@@ -166,6 +166,7 @@ def smart_fresh_start(manifest):
         # older wizard inside the clean-slate zip replace this one.
         admin_config = updates.backup_admin_config()
         updates.stash_running_wizard()
+        calibration = updates.read_calibration(stash=True)
         wiped = True
         wipe_kodi()
 
@@ -187,6 +188,7 @@ def smart_fresh_start(manifest):
         updates.restore_admin_config(admin_config)
         updates.restore_newest_wizard()
         updates.tune_for_device()
+        updates.restore_calibration(calibration)
         updates.reset_slyguy_device_values()
 
         dp.close()
@@ -289,7 +291,7 @@ def update_in_place(url, name, version, build_id, firstrun_steps, extra_headers,
         plan['finish'] = {
             'build_id': build_id, 'version': version, 'name': name, 'keep_state': keep_state,
             'carried': carried, 'pending': pending, 'firstrun_steps': firstrun_steps,
-            'favourites': updates.read_favourites()}
+            'favourites': updates.read_favourites(), 'calibration': updates.read_calibration()}
         inplace.write_journal(plan)
     except transfer.DownloadCancelled:
         dp.close()
@@ -481,6 +483,7 @@ def install_build(url, name, version, build_id,
         if is_update:
             dp.update(0, "Saving your current setup settings...")
             keep_state = updates.snapshot_user_settings(carried, build_id)
+        calibration = updates.read_calibration(stash=True)
         wiped = True
         wipe_kodi()
 
@@ -515,7 +518,7 @@ def install_build(url, name, version, build_id,
             updates.restore_user_files(keep_state)
         updates.finish_install(build_id, version, name, keep_state, carried, pending,
                                firstrun_steps, saved_favourites, maintenance,
-                               progress=lambda m: dp.update(100, m))
+                               progress=lambda m: dp.update(100, m), calibration=calibration)
 
         dp.close()
         transfer.finish(os.path.join(HOME, "build.zip"))

@@ -968,11 +968,15 @@ def _clean_guisettings(xml_bytes, public):
         start, so each install gets its own.
       - services.devicename (public builds): reset to "Kodi"; First Run Setup
         asks for a name.
+      - screen calibration and zoom (all builds): they suit this device's TV.
     """
     text = xml_bytes.decode('utf-8', errors='replace')
     text = re.sub(r'<setting id="services\.deviceuuid"[^>]*?(?:/>|>.*?</setting>)',
                   '<setting id="services.deviceuuid" default="true"></setting>',
                   text, flags=re.S)
+    text = re.sub(r'<resolutions>.*?</resolutions>', '<resolutions />', text, flags=re.S)
+    text = re.sub(r'<setting id="lookandfeel\.skinzoom"[^>]*?(?:/>|>.*?</setting>)',
+                  '<setting id="lookandfeel.skinzoom" default="true">0</setting>', text, flags=re.S)
     if public:
         text = re.sub(r'<setting id="services\.devicename"[^>]*>.*?</setting>',
                       '<setting id="services.devicename" default="true">Kodi</setting>',
