@@ -1,5 +1,5 @@
 import xbmc, xbmcgui, xbmcvfs, os, json, time
-from resources.lib import updates, inplace
+from resources.lib import updates, inplace, pvr
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -795,7 +795,10 @@ def run_service():
 
     # Re-check every 24h while Kodi stays open. Checks that come due during
     # playback (or while setup is running) wait for the next idle moment.
-    while not monitor.waitForAbort(300):
+    priorities_done = not pvr.is_admin_build()
+    while not monitor.waitForAbort(300 if priorities_done else 60):
+        if not priorities_done and not is_busy_for_prompt():
+            priorities_done = pvr.keep_priorities()     # once per start
         if time.time() - last_check < UPDATE_CHECK_INTERVAL:
             continue
         if is_busy_for_prompt():

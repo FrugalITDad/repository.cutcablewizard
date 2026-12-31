@@ -1,5 +1,5 @@
 import xbmc, xbmcgui, xbmcaddon, os, sys, shutil, urllib.error, json, zipfile, xbmcvfs, re
-from resources.lib import updates, buildtools, binaries, transfer, inplace
+from resources.lib import updates, buildtools, binaries, transfer, inplace, pvr
 
 # ---------------------------------------------------------------------------
 # Addon Constants
@@ -689,6 +689,8 @@ def admin_menu(manifest):
     if admin_url and admin_token:
         options.append(("Package & Publish Build",
                         lambda: buildtools.package_and_publish(manifest)))
+    if pvr.is_admin_build():
+        options.append(("Live TV Client Priorities", pvr.menu))
     choice = xbmcgui.Dialog().select("Admin Settings", [o[0] for o in options])
     if choice >= 0:
         options[choice][1]()

@@ -342,6 +342,13 @@ Backgrounds and icons are made portable in every build published this way: full 
 folder is copied into `userdata/backgrounds`. You're warned if a menu image is missing. Builds zipped by
 hand and published from a PC don't get this.
 
+#### Live TV client priorities (Admin build)
+
+Kodi keeps these in its TV database, which isn't part of a build, so a full install resets them. The wizard
+puts them back on the Admin build: HDHomeRun 2, IPTV Simple Client 1 (the higher number is listed first). Change
+them under Admin Settings > **Live TV Client Priorities**, not in Kodi's own settings, or the wizard will change
+them back. Kodi uses new values after a restart.
+
 #### How updates are applied
 
 Accepted updates compare the new build's zip with the device and fetch only the parts that differ. Nothing
