@@ -353,6 +353,11 @@ puts them back on the Admin build: HDHomeRun 2, IPTV Simple Client 1 (the higher
 them under Admin Settings > **Live TV Client Priorities**, not in Kodi's own settings, or the wizard will change
 them back. Kodi uses new values after a restart.
 
+#### Settings for Kodi 22
+
+On Kodi 22 the wizard switches on InputStream FFmpeg Direct's **Disable strict HLS file extension check**, once
+after every build install or update. The setting doesn't exist on Kodi 21, so it can't be part of a build made there.
+
 #### How updates are applied
 
 Accepted updates compare the new build's zip with the device and fetch only the parts that differ. Nothing

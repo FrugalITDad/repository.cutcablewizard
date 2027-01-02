@@ -37,6 +37,7 @@ FAVOURITES_FILE     = os.path.join(HOME, 'userdata', 'favourites.xml')
 STATE_FILES = ['firstrun.txt', 'firstrun_steps.txt', 'last_update_check.txt',
                'post_fresh_start.txt', 'firstrun_completed.json', 'post_update.json',
                'update_snooze.json', 'cache_tuned.json', 'platform_checked.json',
+               'hls_check_set.json',
                'iptv_sync_attempts.txt']
 
 # Canonical order of First Run steps (must match service.run_first_time_setup)
@@ -1276,6 +1277,45 @@ def tune_for_device():
             log(f"Device tuning: {what} left as it was: {e}", xbmc.LOGWARNING)
     log(f"Device tuning: {profile}")
     return profile
+
+
+# ---------------------------------------------------------------------------
+# Kodi 22: streams with unusual file names
+# ---------------------------------------------------------------------------
+# Kodi 22's FFmpeg refuses HLS streams whose files don't have a usual extension,
+# which stops some Live TV channels. InputStream FFmpeg Direct has a setting for
+# it (Advanced > Disable strict HLS file extension check), off by default. It
+# doesn't exist on Kodi 21, where builds are made, so it is switched on here:
+# once per install, so a user who switches it off isn't overruled at every start.
+FFMPEGDIRECT = 'inputstream.ffmpegdirect'
+HLS_SETTING  = 'disableStrictHLSfileExtensionCheck'
+HLS_MARKER   = os.path.join(HOME, 'hls_check_set.json')
+
+
+def relax_hls_check():
+    """
+    Returns True once there is nothing left to do. False: try again later, as
+    the add-on isn't ready (Kodi 22 first replaces the build's Kodi 21 version).
+    """
+    m = re.match(r'\d+', xbmc.getInfoLabel('System.BuildVersion') or '')
+    if not m:
+        return False
+    if int(m.group(0)) < 22 or os.path.exists(HLS_MARKER):
+        return True
+    try:
+        value = xbmcaddon.Addon(FFMPEGDIRECT).getSetting(HLS_SETTING)
+        if not value:                                  # a version without the setting
+            return False
+        if value != 'true':
+            xbmcaddon.Addon(FFMPEGDIRECT).setSetting(HLS_SETTING, 'true')
+            if xbmcaddon.Addon(FFMPEGDIRECT).getSetting(HLS_SETTING) != 'true':
+                return False
+        with open(HLS_MARKER, 'w') as f:
+            json.dump({'set': True}, f)
+        log("FFmpeg Direct: strict HLS file extension check is off.")
+        return True
+    except Exception:                                  # not installed or switched off
+        return False
 
 
 # ---------------------------------------------------------------------------

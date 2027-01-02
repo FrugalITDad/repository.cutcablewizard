@@ -821,6 +821,7 @@ def run_service():
     # Size Kodi's video buffer for this device's RAM (once per install)
     buffer_set = updates.tune_cache()
     last_check = time.time()
+    hls_done   = updates.relax_hls_check()      # Kodi 22 only (once per install)
 
     if os.path.exists(FIRSTRUN_FILE):
         run_first_time_setup(monitor)
@@ -839,10 +840,12 @@ def run_service():
 
     # Re-check every 24h while Kodi stays open. Checks that come due during
     # playback (or while setup is running) wait for the next idle moment.
+    hls_done = hls_done or updates.relax_hls_check()
     priorities_done = not pvr.is_admin_build()
     while not monitor.waitForAbort(300 if priorities_done else 60):
         if not priorities_done and not is_busy_for_prompt():
             priorities_done = pvr.keep_priorities()     # once per start
+        hls_done = hls_done or updates.relax_hls_check()
         if time.time() - last_check < UPDATE_CHECK_INTERVAL:
             continue
         if is_busy_for_prompt():
